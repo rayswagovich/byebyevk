@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ByeByeVK Exporter</title>
+    <style>
+        body { font-family: system-ui, sans-serif; padding: 10px; width: 300px; margin: 0; }
+        h2 { margin: 0 0 4px; font-size: 15px; }
+        p { font-size: 11px; color: #444; margin: 0 0 8px; }
+        button {
+            padding: 7px 4px; background-color: #007bff; color: #fff;
+            border: none; border-radius: 6px; cursor: pointer; font-size: 12px; line-height: 1.2;
+        }
+        button:hover:not(:disabled) { background-color: #0056b3; }
+        button:disabled { background-color: #ccc; cursor: not-allowed; }
+        button:focus-visible { outline: 3px solid #003f8c; outline-offset: 2px; }
+        /* Подпись группы над рядом источников. */
+        .source-caption { font-size: 12px; font-weight: 600; color: #333; margin-bottom: 4px; }
+        /* Подпись второй группы — под общей кнопкой, отдельным блоком. */
+        .source-caption-next { margin-top: 12px; padding-top: 8px; border-top: 1px solid #e5e5e5; }
+        /* Пока единственная функция второй группы — проверка, не выгрузка. */
+        .probe-btn {
+            display: block; width: 100%; padding: 7px; margin-top: 6px; font-size: 12px;
+            background-color: #6c757d;
+        }
+        .probe-btn:hover:not(:disabled) { background-color: #565e64; }
+        /* Сбор списка музыки — рабочая кнопка, а не диагностика. */
+        .music-btn { background-color: #1a7f37; font-weight: 600; }
+        .music-btn:hover:not(:disabled) { background-color: #14682c; }
+        /* Три источника — одним рядом равных кнопок, без карточек вокруг:
+           полные названия и пояснения уходят в title/aria-label. */
+        .source-row { display: flex; gap: 6px; }
+        .source-btn { flex: 1 1 0; min-width: 0; padding: 8px 2px; white-space: nowrap; }
+        /* Общая кнопка: всё сразу, широкой полосой под рядом. */
+        .all-btn {
+            display: block; width: 100%; padding: 9px; font-size: 12px; font-weight: 600;
+            margin-top: 6px; background-color: #1a7f37;
+        }
+        .all-btn:hover:not(:disabled) { background-color: #14682c; }
+        #status { margin-top: 8px; font-size: 12px; line-height: 1.4; }
+        progress { width: 100%; height: 8px; margin-top: 6px; }
+        #error { color: #b00020; margin-top: 6px; font-size: 13px; }
+        .details { color: #666; font-size: 12px; }
+        #log {
+            margin-top: 6px; max-height: 150px; overflow-y: auto;
+            font: 11px/1.45 ui-monospace, Consolas, monospace;
+            background: #f6f6f6; border: 1px solid #ddd; border-radius: 4px;
+            padding: 6px; white-space: pre-wrap; word-break: break-word;
+        }
+        #log .error { color: #b00020; }
+        #log:empty::before { content: 'Журнал пуст'; color: #999; }
+    </style>
+</head>
+<body>
+    <h2>ByeByeVK Exporter</h2>
+    <p>Скачать фото через открытую сессию VK на активной вкладке.</p>
+
+    <!-- Три источника одним рядом под подписью, общая кнопка — полосой под ним. -->
+    <div id="sources"></div>
+
+    <!-- aria-live: скринридер объявляет изменения статуса без перехвата фокуса -->
+    <div id="status" role="status" aria-live="polite">Ожидание запуска…</div>
+    <progress id="progress" max="1" value="0" hidden></progress>
+    <div id="details" class="details" hidden></div>
+    <div id="error" role="alert" hidden></div>
+
+    <!-- Журнал шагов: видно, на каком запросе экспорт застрял. -->
+    <div id="log" role="log" aria-live="polite" aria-label="Журнал экспорта"></div>
+
+    <script src="popup.js"></script>
+</body>
+</html>

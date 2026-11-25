@@ -1,0 +1,35 @@
+{
+    "manifest_version": 3,
+    "name": "ByeByeVK Exporter",
+    "version": "2.9.0",
+    "description": "Экспорт фотографий VK в ZIP-архив без API-ключей, через вашу авторизованную сессию.",
+    "minimum_chrome_version": "120",
+    "content_security_policy": {
+        "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+    },
+    "permissions": [
+        "scripting",
+        "storage",
+        "offscreen",
+        "tabs"
+    ],
+    "host_permissions": [
+        "https://vk.ru/*",
+        "https://vk.com/*",
+        "https://*.vkuserphoto.ru/*",
+        "https://*.userapi.com/*"
+    ],
+    "background": {
+        "service_worker": "background.js"
+    },
+    "content_scripts": [
+        {
+            "matches": ["https://vk.ru/*", "https://vk.com/*"],
+            "js": ["vk_parse.js", "content_script.js"],
+            "run_at": "document_idle"
+        }
+    ],
+    "action": {
+        "default_popup": "popup.html"
+    }
+}
