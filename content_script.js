@@ -11,7 +11,7 @@
     // старую копию скрипта, а PING у неё по-прежнему отвечает — по журналу этого
     // не видно. Меняйте число при каждой правке файла: background сверяет ответ
     // с ожидаемым и сам перезапускает вкладку.
-    const BUILD = 9;
+    const BUILD = 10;
 
     // --- Константы, сверенные с gallery-dl/extractor/vk.py ---
     // Хост берём текущий, чтобы сохранить домен сессии (vk.ru или vk.com).
@@ -521,7 +521,20 @@
         let offset = 0;
         let total = null;
         let emptyPages = 0;
-        for (let page = 0; page < 2000; page += 1) {
+        // Пакет без новых треков — признак того, что VK отдаёт уже собранное.
+        // Раньше этот случай ловился только при известном total, и без него
+        // цикл крутился 2000 итераций по 250–600 мс — это и выглядело как
+        // «бесконечный сбор».
+        let stalled = 0;
+        const DEADLINE_MS = 120_000;
+        const startedAt = Date.now();
+        for (let page = 0; page < 500; page += 1) {
+            if (Date.now() - startedAt > DEADLINE_MS && !all.length) {
+                return { audios: all, total, error: null, ended: 'нет ответа за 2 минуты' };
+            }
+            if (stalled >= 3) {
+                return { audios: all, total, error: null, ended: `${stalled} страниц без новых треков` };
+            }
             const fields = {
                 act: 'load_section',
                 al: '1',
@@ -548,8 +561,9 @@
                 all.push(audio);
                 added.push(audio);
             }
-            log('info', `${'load_section'}: offset ${offset}, +${added.length} новых из ${raw.length}` +
-                ` (всего ${all.length}${total != null ? '/' + total : ''})`);
+            log('info', `load_section: offset ${offset}, новых ${added.length} из ${raw.length}` +
+                ` (всего ${all.length}${total != null ? '/' + total : ''})` +
+                `${raw.length && !added.length ? ', повторов подряд ' + (stalled + 1) : ''}`);
             onProgress?.({ offset, total, collected: all.length, newCount: added.length });
             // Пустой пакет — единственный честный признак конца: total у этого
             // акта не документирован. Второй пустой подряд на случай, если VK
@@ -560,12 +574,20 @@
             } else {
                 emptyPages = 0;
             }
+            // Непустой пакет без новых треков: VK повторяет уже собранное
+            // (та же беда, что у альбомов). Считаем подряд и останавливаем.
+            if (raw.length && !added.length) {
+                stalled += 1;
+            } else if (added.length) {
+                stalled = 0;
+            }
             // Пакет без новых треков и без роста total — дальше только дубли.
             if (raw.length && !added.length && total != null && all.length >= total) {
                 return { audios: all, total, error: null, ended: 'список закрыт' };
             }
-            offset += raw.length || 0;
-            if (!raw.length) offset += 10;
+            // Смещение двигаем по длине сырого пакета, но не меньше единицы:
+            // VK может вернуть пустую строку, и offset тогда не сдвинется.
+            offset += raw.length || 10;
             await sleep(jitter());
         }
         return { audios: all, total, error: null, ended: 'лимит страниц' };

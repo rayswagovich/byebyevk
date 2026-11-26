@@ -147,7 +147,10 @@ const PHOTO_SOURCES = ['profile', 'saved', 'albums'];
 async function requestStart({ sources, format } = {}) {
     const state = await getState();
     if (state && ['starting', 'collecting', 'packing'].includes(state.phase)) {
-        return { status: 'error', error: 'Экспорт уже выполняется.' };
+        // Застрявший запуск (вкладка закрыта, страница не ответила) не должен
+        // блокировать новые попытки: старше 15 минут — считаем брошенным.
+        const stale = Date.now() - (state.startedAt || 0) > 15 * 60_000;
+        if (!stale) return { status: 'error', error: 'Экспорт уже выполняется.' };
     }
 
     // Попап — недоверенный ввод: чистим до известных значений, а не пробрасываем как есть.
@@ -258,7 +261,7 @@ async function getActiveVkTab(directAlbum) {
 // Отпечаток content_script.js. Должен совпадать с BUILD в нём: вкладка,
 // открытая до перезагрузки расширения, отвечает на PING старой копией, и без
 // сверки работают старые правила сбора — молча.
-const EXPECTED_BUILD = 9;
+const EXPECTED_BUILD = 10;
 
 // Ждёт, пока обновлённая вкладка отдаст PING нужной сборки.
 async function waitForContentScript(tabId) {
@@ -546,6 +549,9 @@ async function audioProbePoll() {
 
 // --- Сбор ---
 async function onExportStarted({ jobId, owner, ownerName, tabId }) {
+    // musicOnly/format задал requestStart: их нельзя терять при слиянии
+    // состояния, иначе следующий запуск фото пойдёт как музыка.
+    const state = (await getState()) || {};
     await setState({
         jobId,
         tabId: tabId ?? null,
@@ -559,7 +565,11 @@ async function onExportStarted({ jobId, owner, ownerName, tabId }) {
         // перехват не проработает ни секунды.
         probeUntil: Date.now() + PROBE_MS,
         probeUsed: false,
-        probeCalls: []
+        probeCalls: [],
+        // Формат и признак «только музыка» переносятся из requestStart.
+        format: state.format || 'zip',
+        musicOnly: Boolean(state.musicOnly),
+        sources: state.sources || ALL_SOURCES
     });
 
     // Фото прошлого запуска не должны попасть в новый архив.
