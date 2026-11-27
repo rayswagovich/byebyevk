@@ -71,15 +71,11 @@ async function handleMessage(message, sender) {
             return onLog(message);
 
         case 'GET_STATE':
+            // Попап при открытии мог застать состояние брошенного запуска:
+            // воркер умер посреди подготовки, и фаза осталась в хранилище.
+            // Чистим по времени, а не по вере в память — её нет.
+            await reapStaleState();
             return { state: await getState(), log: await getLog() };
-
-        // Исследование музыки: ловим audio-запросы страницы и форму ответа.
-        // Ничего не выгружает и не хранит вне сессии браузера.
-        case 'AUDIO_PROBE_START':
-            return audioProbeStart();
-
-        case 'AUDIO_PROBE_POLL':
-            return audioProbePoll();
 
         default:
             return { status: 'ignored' };
@@ -140,11 +136,24 @@ async function onLog({ jobId, level, text }) {
 // и одна кнопка музыки — там собирается список треков, а не файлы.
 const ALL_SOURCES = ['profile', 'saved', 'albums', 'music'];
 const SOURCE_NAME = { profile: 'Фото профиля', saved: 'Сохранённые фото', albums: 'Альбомы', music: 'Музыка (список)' };
-const FORMATS = ['zip', 'csv'];
+// Форматы файлов: zip — фото, остальные четыре — только список музыки.
+const AUDIO_FORMATS = ['csv', 'txt', 'json', 'm3u8'];
+const FORMATS = ['zip', ...AUDIO_FORMATS];
 // Источники, которые дают файлы: только их результаты попадают в архив.
 const PHOTO_SOURCES = ['profile', 'saved', 'albums'];
 
-async function requestStart({ sources, format } = {}) {
+// Владелец из поля попапа. Попап — недоверенный ввод, поэтому принимаем
+// только целое число (у сообществ со знаком минус) и ничего больше: запрос
+// уходит в VK параметром owner_id.
+function normalizeOwnerId(value) {
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value !== 0) return value;
+    const text = String(value == null ? '' : value).trim();
+    if (!/^-?\d{1,20}$/.test(text)) return null;
+    const num = Number(text);
+    return Number.isSafeInteger(num) && num !== 0 ? num : null;
+}
+
+async function requestStart({ sources, format, ownerId } = {}) {
     const state = await getState();
     if (state && ['starting', 'collecting', 'packing'].includes(state.phase)) {
         // Застрявший запуск (вкладка закрыта, страница не ответила) не должен
@@ -156,17 +165,30 @@ async function requestStart({ sources, format } = {}) {
     // Попап — недоверенный ввод: чистим до известных значений, а не пробрасываем как есть.
     const wanted = (Array.isArray(sources) ? sources : []).filter((key) => ALL_SOURCES.includes(key));
     const chosen = wanted.length ? [...new Set(wanted)] : ALL_SOURCES;
-    // Формат определяет цель запуска: csv — только список музыки, zip — файлы.
+    // Формат определяет цель запуска: любой из списка музыки — только текст,
+    // zip — файлы. Фото в TXT/JSON/M3U8 не выгружаются, поэтому там формат
+    // откатывается к zip, а не превращает запуск в пустой файл.
     const onlyMusic = chosen.every((key) => key === 'music');
-    const fmt = FORMATS.includes(format) && (format === 'csv' || !onlyMusic) ? format : (onlyMusic ? 'csv' : 'zip');
+    const fmt = FORMATS.includes(format)
+        ? (AUDIO_FORMATS.includes(format) ? (onlyMusic ? format : 'zip') : format)
+        : (onlyMusic ? 'csv' : 'zip');
     const packFormat = fmt;
+
+    // Ручной id перекрывает страницу: пользователь просил не переключать
+    // вкладки. Пустое поле — работаем по той странице, что открыта.
+    const manualOwner = normalizeOwnerId(ownerId);
+    if (ownerId != null && String(ownerId).trim() && manualOwner == null) {
+        return { status: 'error', error: 'id должен быть числом, например 639313668 или -227717739.' };
+    }
 
     // Открытая страница сама говорит, какой список нужен: /album<owner>_<id>
     // перекрывает кнопку, а страницу «Сохранённые» (альбом 000) по URL не
     // отличить от фото профиля — её берём, только если нажата кнопка saved.
-    const tab = await getActiveVkTab(chosen.includes('saved'));
+    // При ручном id прямые ссылки на альбом игнорируются: страница может быть
+    // любого владельца.
+    const tab = await getActiveVkTab(chosen.includes('saved'), manualOwner != null);
     if (!tab) {
-        return { status: 'error', error: chosen.includes('saved')
+        return { status: 'error', error: chosen.includes('saved') || manualOwner != null
             ? 'Откройте вкладку vk.ru или vk.com.'
             : 'Откройте страницу профиля vk.ru, а не отдельное фото или альбом «Сохранённые».' };
     }
@@ -176,6 +198,9 @@ async function requestStart({ sources, format } = {}) {
         logJobId: `start-${Date.now()}`,
         jobId: null,
         phase: 'starting',
+        // Отдельная метка подготовки: startedAt относится ко всему запуску и
+        // при показе «Подготовка… N с» давал ложные минуты из прошлых прогонов.
+        startingAt: Date.now(),
         collected: 0,
         total: null,
         album: null,
@@ -183,8 +208,10 @@ async function requestStart({ sources, format } = {}) {
         sources: chosen,
         format: fmt,
         packFormat,
+        // Ручной id: контент-скрипт берёт его вместо владельца страницы.
+        ownerOverride: manualOwner,
         // У музыкального запуска нет фото: без этого сброса архив прошлого
-        // прогона попал бы в новый CSV.
+        // прогона попал бы в новый список.
         musicOnly: onlyMusic,
         exportTabId: tab.id,
         // Снимок запросов страницы с прошлого запуска. Список альбомов VK
@@ -201,6 +228,12 @@ async function requestStart({ sources, format } = {}) {
         filename: null
     });
 
+    // Сторож на будильнике, а не на setTimeout: воркер убивает MV3 через
+    // ~30 с простоя, и таймер в памяти умирает вместе с ним — фаза «starting»
+    // оставалась навсегда. chrome.alarms живёт вне воркера и поднимает его.
+    await armGuard(60_000);
+
+
     try {
         // content_scripts объявлен в manifest, но после установки/перезагрузки
         // расширения уже открытая вкладка его не получит — досылаем вручную.
@@ -214,8 +247,10 @@ async function requestStart({ sources, format } = {}) {
         const response = await withTimeout(chrome.tabs.sendMessage(tab.id, {
             type: 'START_EXPORT',
             sources: chosen,
-            format: fmt
+            format: fmt,
+            ownerId: manualOwner
         }), 15_000, 'страница не ответила на запуск');
+        await disarmGuard();
         // Страница отвечает сразу и собирает следом: терминальные ошибки
         // (нет доступа, капча) приходят отдельным EXPORT_ERROR.
         if (response?.status !== 'started') {
@@ -225,6 +260,7 @@ async function requestStart({ sources, format } = {}) {
         }
         return { status: 'started', tabId: tab.id };
     } catch (error) {
+        await disarmGuard();
         // Реальная причина иначе теряется: «перезагрузите вкладку» не отличает
         // выключенный скрипт от молчащего ответа.
         await setState({ phase: 'error', error: String(error.message || error) });
@@ -248,10 +284,13 @@ function withTimeout(promise, ms, message) {
     ]);
 }
 
-async function getActiveVkTab(directAlbum) {
+async function getActiveVkTab(directAlbum, ignoreUrl = false) {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab || !tab.url) return null;
     if (!/^https:\/\/vk\.(ru|com)\//.test(tab.url)) return null;
+    // Ручной id: сбор идёт по введённому владельцу, поэтому вид страницы
+    // (профиль, фото, альбом) больше не ограничивает запуск.
+    if (ignoreUrl) return tab;
     if (!directAlbum && /^https:\/\/vk\.(ru|com)\/(?:photo\d+|album-?\d+_0+)(?:[/?]|$)/.test(tab.url)) {
         return null;
     }
@@ -261,7 +300,7 @@ async function getActiveVkTab(directAlbum) {
 // Отпечаток content_script.js. Должен совпадать с BUILD в нём: вкладка,
 // открытая до перезагрузки расширения, отвечает на PING старой копией, и без
 // сверки работают старые правила сбора — молча.
-const EXPECTED_BUILD = 10;
+const EXPECTED_BUILD = 17;
 
 // Ждёт, пока обновлённая вкладка отдаст PING нужной сборки.
 async function waitForContentScript(tabId) {
@@ -347,204 +386,94 @@ async function onNeedPhotos({ jobId, photoIds, photos }) {
     return { status: 'accepted' };
 }
 
-// --- Исследование музыки (список треков, без аудиофайлов) ---
-// Задача: узнать, каким запросом текущий web-клиент VK получает свой список
-// аудио и в каком порядке лежат поля в кортеже трека. В открытых источниках
-// это не проверяется: галереи для скачивания аудио VK не поддерживают, а
-// коды, которые читают чужой токен, запрещены принципом проекта. Поэтому
-// перехват идёт в MAIN-мире страницы (CSP VK режет инлайн-скрипты, а
-// executeScript проверки CSP не проходит), а наружу отдаётся только
-// описание формы: имена ключей и типы, без значений и без id.
-const AUDIO_PROBE_MS = 90_000;
-const AUDIO_PROBE_KEY = 'audioProbe';
-const AUDIO_PROBE_LIMIT = 40;
+// Сторож состояния живёт на chrome.alarms (см. GUARD_ALARM ниже): таймеры в
+// памяти service worker не переживают его сон.
 
-async function audioProbeStart() {
-    const tab = await getActiveVkTab(true);
-    if (!tab) return { status: 'error', error: 'Откройте вкладку vk.ru (страницу с музыкой или профиль) и повторите.' };
+// --- Сторож по chrome.alarms ---
+// Таймеры в памяти service worker не переживают его сон: MV3 убивает воркер
+// примерно через 30 секунд простоя, и `setTimeout` вместе с ним. Тогда фаза
+// «starting» навсегда остаётся в storage.session, а попап показывает
+// «Подготовка… 130 с». Будильник живёт вне воркера и поднимает его снова.
+const GUARD_ALARM = 'byebyevk-guard';
 
-    const until = Date.now() + AUDIO_PROBE_MS;
-    await chrome.storage.session.set({ [AUDIO_PROBE_KEY]: { tabId: tab.id, until, seen: [], notes: [] } });
-    await onLog({ jobId: 'audio', level: 'info', text: `Проверка музыки: слушаю аудио-запросы вкладки ${AUDIO_PROBE_MS / 1000} с.` }).catch(() => {});
-
-    const installed = await audioProbeInstall(tab.id);
-    await onLog({
-        jobId: 'audio',
-        level: installed.ok ? 'info' : 'error',
-        text: installed.ok
-            ? 'Перехват установлен. Откройте раздел «Музыка» (или страницу с треками) и полистайте список — журнал покажет, что VK спросил.'
-            : `Перехват не установился: ${installed.error}`
-    }).catch(() => {});
-    return { status: 'ok', installed: installed.ok };
+async function armGuard(delayMs) {
+    await chrome.alarms.create(GUARD_ALARM, { when: Date.now() + delayMs });
 }
 
-// Ставит в MAIN-мире обёртки на fetch/XHR. У этой сессии своя задача: адреса
-// audio-запросов и форма ответа (её печатает попап). Перехват альбомов выше
-// остаётся нетронутым — там важен только адрес и своя веха в состоянии.
-async function audioProbeInstall(tabId) {
-    try {
-        await chrome.scripting.executeScript({
-            target: { tabId },
-            world: 'MAIN',
-            func: () => {
-                const store = (window.__byeByeVKAudio || (window.__byeByeVKAudio = { calls: [], notes: [] }));
-                const NATIVE = window.__byeByeNativeFetch || window.fetch;
-                window.__byeByeNativeFetch = NATIVE;
-                if (window.__byeByeAudioInstalled) return true;
-                window.__byeByeAudioInstalled = true;
-
-                const isAudio = (url) => /al_audio\.php|audio|playlist/i.test(String(url));
-                // Запросы vk.com уходят форме ответа как есть, но tokens здесь
-                // не место: клиентский access_token страница получает сама, и
-                // класть его в журнал расширения нельзя ни под каким видом.
-                // Маскируем здесь, в MAIN-мире, — наружу уходит уже чистое.
-                // Захват-группа вместо строки замены: короткая форма '$1***'
-                // в сериализованной функции обрезает имя параметра.
-                const mask = (text) => String(text == null ? '' : text)
-                    .replace(/vk1\.[A-Za-z0-9._-]+/g, 'vk1.***')
-                    .replace(/(access_token=)[^&\s]+/gi, (_, name) => name + '***')
-                    .replace(/(section_id=)[^&\s]+/gi, (_, name) => name + '***')
-                    .replace(/(audio_ids=)[^&\s]+/gi, (_, name) => name + '***');
-                const keep = (entry) => {
-                    if (store.calls.length > 60) return;
-                    const clean = { method: entry.method, url: mask(entry.url).slice(0, 200), body: entry.body ? mask(entry.body).slice(0, 200) : null };
-                    const key = `${clean.method} ${clean.url} ${clean.body || ''}`;
-                    if (store.calls.some((c) => c.key === key)) return;
-                    store.calls.push({ ...clean, key });
-                };
-                const note = (text) => {
-                    if (store.notes.length > 20) return;
-                    if (store.notes.includes(text)) return;
-                    store.notes.push(text);
-                };
-
-                // Форма, а не содержимое: имена ключей и типы. Значения треков
-                // не нужны, чтобы понять структуру, зато их потерю потом не
-                // восстановить — поэтому здесь всё режется до описания.
-                // Обёртка fetch копирует тело ответа через clone(), поэтому
-                // страница вмешательства не замечает.
-                const shape = (value, depth = 0) => {
-                    if (value === null) return 'null';
-                    if (Array.isArray(value)) {
-                        const head = depth > 3 ? '…' : value.slice(0, 3).map((item) => shape(item, depth + 1));
-                        return `[${value.length}: ${head.join(', ')}${value.length > 3 ? ', …' : ''}]`;
-                    }
-                    const type = typeof value;
-                    if (type !== 'object') return type === 'string' ? 'str' : type;
-                    const keys = Object.keys(value);
-                    if (!keys.length) return '{}';
-                    // Массивоподобные объекты VK (например request_params) отдают
-                    // ключи «0», «1», … — печатаем их как массив: раньше форма
-                    // падала здесь с «inner.join is not a function».
-                    const indexed = keys.length > 2 && keys.every((key, index) => key === String(index));
-                    const parts = keys.slice(0, 24).map((key) => indexed ? shape(value[key], depth + 1) : `${key}: ${shape(value[key], depth + 1)}`);
-                    const body = parts.join(', ') + (keys.length > 24 ? ', …' : '');
-                    return indexed ? `{${keys.length}: ${body}}` : `{${body}}`;
-                };
-
-                // Ответ al_audio.php — JSON, иногда с префиксом for(;;);.
-                // Не-JSON (HTML капчи, редирект) отдаём первыми символами:
-                // по ним видно, что вместо данных пришла страница.
-                const describe = (text) => {
-                    const start = text.indexOf('{');
-                    if (start === -1) return `не JSON, ${text.length} симв.: ${mask(text).slice(0, 60).replace(/\s+/g, ' ')}`;
-                    try {
-                        const data = JSON.parse(text.slice(start));
-                        const payload = data && data.payload;
-                        if (!Array.isArray(payload)) {
-                            // web.api.vk.ru отвечает {response:…} или {error:…}:
-                            // по этим именам видно, был ли вызов удачным.
-                            const root = Object.keys(data || {}).join(', ') || 'без ключей';
-                            const shapeText = shape(data);
-                            if (data && data.error) return `API error ${data.error.error_code}: ${String(data.error.error_msg || '').slice(0, 80)}`;
-                            return `корень {${root}}: ${shapeText}`;
-                        }
-                        // У al_audio.php payload[0] — номер страницы (число), а не
-                        // код ошибки, как у al_photos.php: это разные эндпоинты.
-                        const head = payload[0];
-                        const tail = payload[1];
-                        return `payload[0]=${shape(head, 1)}; payload[1]=${shape(tail, 1)}`;
-                    } catch (error) {
-                        return `JSON не разобрался: ${error.message}`;
-                    }
-                };
-
-                window.fetch = function (input, init) {
-                    const url = typeof input === 'string' ? input : String((input && input.url) || '');
-                    const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
-                    const body = (init && typeof init.body === 'string') ? init.body.slice(0, 400) : null;
-                    const promise = NATIVE.apply(this, arguments);
-                    if (!isAudio(url)) return promise;
-                    keep({ method, url, body });
-                    return promise.then((response) => {
-                        try {
-                            response.clone().text().then((text) => note(`${method} ${mask(url).slice(0, 120)} → ${describe(text)}`)).catch(() => note(`${method} ${mask(url).slice(0, 120)} → тело не прочиталось`));
-                        } catch (e) { /* страница не должна ломаться из-за нас */ }
-                        return response;
-                    });
-                };
-
-                const nativeXhr = window.XMLHttpRequest;
-                if (typeof nativeXhr === 'function') {
-                    const open = nativeXhr.prototype.open;
-                    const send = nativeXhr.prototype.send;
-                    nativeXhr.prototype.open = function (method, url) {
-                        try { this.__byeByeAudioUrl = String(url); } catch (e) { /* см. выше */ }
-                        return open.apply(this, arguments);
-                    };
-                    nativeXhr.prototype.send = function (body) {
-                        try {
-                            const url = this.__byeByeAudioUrl || '';
-                            if (isAudio(url)) {
-                                keep({ method: 'XHR', url, body: typeof body === 'string' ? body : null });
-                                this.addEventListener('load', () => {
-                                    try {
-                                        const text = this.responseType === '' || this.responseType === 'text' ? String(this.responseText || '') : '';
-                                        note(`XHR ${mask(url).slice(0, 120)} → ${text ? describe(text) : 'не текстовый ответ: ' + this.responseType}`);
-                                    } catch (e) { /* см. выше */ }
-                                });
-                            }
-                        } catch (e) { /* см. выше */ }
-                        return send.apply(this, arguments);
-                    };
-                }
-                return true;
-            }
-        });
-        return { ok: true };
-    } catch (error) {
-        return { ok: false, error: String(error.message || error) };
-    }
+async function disarmGuard() {
+    await chrome.alarms.clear(GUARD_ALARM);
 }
 
-// Собирает перехваченное: новые запросы по адресу, описания формы ответа —
-// целиком (их всегда единицы). Токены и section_id вырезаются ещё в MAIN-мире
-// (см. mask в audioProbeInstall), сюда они не доходят.
-async function audioProbePoll() {
-    const stored = await chrome.storage.session.get(AUDIO_PROBE_KEY);
-    const session = stored[AUDIO_PROBE_KEY];
-    if (!session) return { status: 'error', error: 'Проверка не запущена.' };
-    if (Date.now() > session.until) {
-        return { status: 'expired', calls: session.seen, notes: session.notes };
+// Проверка состояния при любом пробуждении будильника: если работа висит
+// слишком долго без движения, это ошибка с причиной, а не тишина.
+async function runGuard() {
+    const state = await getState();
+    if (!state) return;
+    const phase = state.phase;
+    if (phase === 'starting') {
+        const since = state.startingAt || state.startedAt || Date.now();
+        if (Date.now() - since > 60_000) {
+            await setState({
+                phase: 'error',
+                error: 'Подготовка не завершилась: страница VK не ответила на запуск. '
+                    + 'Перезагрузите вкладку VK и нажмите кнопку ещё раз.'
+            });
+        } else {
+            await armGuard(60_000);
+        }
+        return;
     }
-    try {
-        const [result] = await chrome.scripting.executeScript({
-            target: { tabId: session.tabId },
-            world: 'MAIN',
-            func: () => (window.__byeByeVKAudio
-                ? { calls: window.__byeByeVKAudio.calls.map(({ method, url, body }) => ({ method, url, body })), notes: window.__byeByeVKAudio.notes.slice() }
-                : { calls: [], notes: [] })
-        });
-        const seen = new Set(session.seen);
-        const fresh = (result?.result?.calls || []).filter((call) => !seen.has(`${call.method} ${call.url} ${call.body || ''}`));
-        const notes = (result?.result?.notes || []).slice(0, 20);
-        await chrome.storage.session.set({
-            [AUDIO_PROBE_KEY]: { ...session, seen: [...seen, ...fresh.map((c) => `${c.method} ${c.url} ${c.body || ''}`)].slice(0, AUDIO_PROBE_LIMIT * 3) }
-        });
-        return { status: 'ok', calls: fresh, notes, remaining: session.until - Date.now() };
-    } catch (error) {
-        return { status: 'error', error: String(error.message || error) };
+    if (phase === 'collecting') {
+        const quiet = Date.now() - (state.progressAt || state.startedAt || Date.now());
+        if (quiet > 180_000) {
+            await setState({
+                phase: 'error',
+                error: 'Сбор остановился: 3 минуты без единого ответа от страницы. '
+                    + 'Проверьте журнал (строки load_section) и перезагрузите вкладку VK.'
+            });
+        } else {
+            await armGuard(Math.max(60_000, 180_000 - quiet));
+        }
+        return;
     }
+    if (phase === 'packing') {
+        const quiet = Date.now() - (state.packedAt || state.finishedAt || Date.now());
+        if (quiet > 90_000) {
+            await setState({ phase: 'error', error: 'Упаковка не отвечает: загрузка фото не началась.' });
+        } else {
+            await armGuard(90_000);
+        }
+    }
+    // done/error — сторож больше не нужен.
+}
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === GUARD_ALARM) runGuard().catch(() => {});
+});
+
+// Брошенное состояние: фаза висит в хранилище, но владельца процесса уже нет
+// (service worker уснул). Сроки те же, что у сторожа, но проверяются при
+// открытии попапа — это работает даже если будильник не успел сработать.
+const STALE_MS = { starting: 60_000, collecting: 180_000, packing: 90_000 };
+
+async function reapStaleState() {
+    const state = await getState();
+    if (!state) return;
+    const limit = STALE_MS[state.phase];
+    if (!limit) return;
+    const since = state.phase === 'starting'
+        ? (state.startingAt || state.startedAt)
+        : (state.progressAt || state.packedAt || state.startedAt);
+    if (!since || Date.now() - since <= limit) return;
+    await chrome.alarms.clear(GUARD_ALARM);
+    await setState({
+        phase: 'error',
+        error: state.phase === 'starting'
+            ? 'Подготовка оборвалась: страница VK не ответила. Перезагрузите вкладку VK и повторите.'
+            : state.phase === 'collecting'
+                ? 'Сбор оборвался: вкладка VK перестала отвечать. Проверьте журнал и повторите.'
+                : 'Упаковка оборвалась: проверьте журнал.'
+    });
 }
 
 // --- Сбор ---
@@ -569,8 +498,16 @@ async function onExportStarted({ jobId, owner, ownerName, tabId }) {
         // Формат и признак «только музыка» переносятся из requestStart.
         format: state.format || 'zip',
         musicOnly: Boolean(state.musicOnly),
-        sources: state.sources || ALL_SOURCES
+        sources: state.sources || ALL_SOURCES,
+        // С какого момента ждём первый пакет: по этой метке watchdog решает,
+        // что сбор завис, а не работает (попап показывает «Подготовка…»).
+        progressAt: Date.now(),
+        startedAt: state.startedAt || Date.now()
     });
+
+    // Сторож сбора живёт на chrome.alarms: setTimeout в воркере умирает вместе
+    // с ним, и тогда сбор может молчать сколько угодно.
+    await armGuard(60_000);
 
     // Фото прошлого запуска не должны попасть в новый архив.
     await clearPhotoStore();
@@ -663,7 +600,10 @@ async function onProgress({ jobId, album, offset, total, collected, warning }) {
         offset,
         total: total ?? state.total,
         collected: collected ?? state.collected,
-        warning: warning || null
+        warning: warning || null,
+        // Метка «последний раз что-то пришло»: по ней попап отличает
+        // долгую работу от зависания, не открывая DevTools.
+        progressAt: Date.now()
     });
     return { status: 'ok' };
 }
@@ -710,11 +650,26 @@ function dedupeAudios(list) {
     return out;
 }
 
+// Слияние уже собранных адресов с новыми: без дедупликации один и тот же
+// запрос попадал в журнал десятки раз за сбор. Верхняя граница держится в
+// onProbe, а не здесь: переполнение должно сказать странице «хватит», иначе
+// она шлёт оставшийся шум в никуда.
+function mergeProbeCalls(state, calls) {
+    const seen = new Set();
+    const merged = [];
+    for (const call of [...(state.probeCalls || []), ...(calls || [])]) {
+        if (!call || !call.url) continue;
+        const key = `${call.method || 'GET'} ${call.url}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        merged.push(call);
+    }
+    return merged.slice(0, PROBE_LIMIT * 2);
+}
+
 // Копит адреса запросов, которые страница сделала сама. Нужен, когда
 // альбомов не нашлось: по журналу видно, что VK реально вызывал, и
-// следующий шаг — не догадка. Верхняя граница держится здесь, а не в
-// mergeProbeCalls: переполнение должно сказать странице «хватит», иначе
-// она шлёт оставшийся шум в никуда.
+// следующий шаг — не догадка.
 // Каждый тик вычитывает MAIN-мир и отвечает новыми адресами: контент-скрипт
 // хранит их у себя — executeScript ему недоступен.
 async function onProbe({ jobId }) {
@@ -767,16 +722,23 @@ async function onCollected({ jobId }) {
 
     // Сессия перехвата закрывается на итоге: дальше шум от упаковки не нужен.
     await setState({ probeUntil: null });
+    // Сбор закончился: сторож больше не нужен (при упаковке его поставит
+    // onCollected заново под фазу packing).
+    await disarmGuard();
 
     // Запуск только за музыкой: файлы не качаются вовсе, поэтому вместо сбора
-    // ZIP отдаём CSV со списком треков.
-    if (state.format === 'csv' || state.musicOnly) {
+    // ZIP отдаём список треков в выбранном формате (CSV, TXT, JSON или M3U8).
+    if (AUDIO_FORMATS.includes(state.format) || state.musicOnly) {
         const stored = await chrome.storage.session.get(AUDIO_KEY);
         const audios = stored[AUDIO_KEY] || [];
         if (!audios.length) {
-            const error = 'Треки не найдены. Откройте vk.ru (любую страницу VK под своей сессией) и повторите: '
-                + 'список приходит от al_audio.php act=load_section, а пустой ответ без сессии выглядит так же, как «нет музыки». '
-                + 'Подробности — в журнале.';
+            // Текст по факту: пустой ответ al_audio.php не отличить от неверных
+            // параметров запроса, отсутствия сессии и пустой музыки. Не
+            // обещаем одну причину — отправляем смотреть журнал.
+            const error = 'Треки не найдены. Пустой ответ al_audio.php возможен при неверных параметрах запроса, '
+                + 'без сессии и когда у владельца нет музыки — по ответу их не различить. '
+                + 'В журнале строка «load_section: поля запроса … форма ответа …» показывает, что прислал VK: '
+                + 'сравните её с запросом в DevTools → Network (фильтр al_audio.php) на странице «Музыка».';
             await setState({ phase: 'error', error });
             return { status: 'error', error };
         }
@@ -787,12 +749,12 @@ async function onCollected({ jobId }) {
                 target: 'offscreen',
                 type: 'PACK',
                 jobId,
-                format: 'csv',
+                format: AUDIO_FORMATS.includes(state.format) ? state.format : 'csv',
                 audios
             }).catch(() => {});
             return { status: 'packing' };
         } catch (error) {
-            await setState({ phase: 'error', error: 'Не удалось собрать CSV: ' + String(error.message || error) });
+            await setState({ phase: 'error', error: 'Не удалось собрать файл списка: ' + String(error.message || error) });
             return { status: 'error' };
         }
     }
@@ -822,22 +784,10 @@ async function onCollected({ jobId }) {
         return { status: 'error', error };
     }
 
-    // Пропавший PACK (offscreen свалился при старте) иначе оставляет прогресс
-    // висеть навсегда. Watchdog: нет ни одного PACK_PROGRESS 90 с — ошибка.
-    // Сама упаковка может идти сколько угодно: PACK_PROGRESS приходит каждые 25 фото.
-    const packWatchdog = setInterval(async () => {
-        const latest = await getState();
-        if (!latest || latest.jobId !== jobId || latest.phase !== 'packing') {
-            clearInterval(packWatchdog);
-            return;
-        }
-        if (Date.now() - (latest.packedAt || latest.finishedAt || Date.now()) > 90_000) {
-            clearInterval(packWatchdog);
-            await setState({ phase: 'error', error: 'Упаковка не отвечает: загрузка фото не началась. Откройте журнал и повторите запуск.' });
-        }
-    }, 30_000);
-
+    // Упаковку тоже стережёт будильник: setInterval в воркере умирает вместе
+    // с ним, и прогресс тогда висит навсегда.
     await setState({ phase: 'packing', total: count, packed: 0, packedTotal: count, packedAt: Date.now() });
+    await armGuard(90_000);
 
     try {
         await ensureOffscreen();
@@ -851,7 +801,7 @@ async function onCollected({ jobId }) {
         }).catch(() => {});
         return { status: 'packing' };
     } catch (error) {
-        clearInterval(packWatchdog);
+        await disarmGuard();
         await setState({ phase: 'error', error: 'Не удалось запустить упаковку: ' + String(error.message || error) });
         return { status: 'error' };
     }
@@ -866,6 +816,7 @@ async function onError({ jobId, error }) {
         CAPTCHA: 'VK запросил подтверждение. Откройте vk.com, пройдите проверку и повторите.'
     }[error] || error;
 
+    await disarmGuard();
     await setState({ phase: 'error', error: human });
     return { status: 'ok' };
 }

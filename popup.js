@@ -8,6 +8,8 @@ const progressEl = document.getElementById('progress');
 const detailsEl = document.getElementById('details');
 const errorEl = document.getElementById('error');
 const logEl = document.getElementById('log');
+const debugBtn = document.getElementById('debugBtn');
+const ownerInput = document.getElementById('ownerId');
 
 // Три источника — ровно то, что просил пользователь: фото профиля,
 // сохранённые фото, альбомы. Формат у всех один: ZIP-архив.
@@ -19,6 +21,15 @@ const SOURCES = [
 ];
 
 const FORMAT = 'zip';
+
+// Четыре формата списка музыки. Файлы треков не скачиваются ни в одном из
+// них — различается только вид файла со списком.
+const MUSIC_FORMATS = [
+    { key: 'csv', label: 'CSV', hint: 'Таблица для Excel: исполнитель, название, альбом' },
+    { key: 'txt', label: 'TXT', hint: 'Одна строка на трек — для поиска и заметок' },
+    { key: 'json', label: 'JSON', hint: 'Все поля трека для скриптов и импорта' },
+    { key: 'm3u8', label: 'M3U8', hint: 'Плейлист со ссылками на файлы: откроется в плеере' }
+];
 
 const PHASE_TEXT = {
     idle: 'Ожидание запуска…',
@@ -67,127 +78,107 @@ function buildButtons() {
     all.setAttribute('aria-label', 'Скачать все три источника одним ZIP-архивом');
     all.addEventListener('click', () => requestExport(SOURCES.map((source) => source.key), all));
 
-    // Вторая группа под рядом: разделы, которые расширение не экспортирует.
-    // Подпись без кнопок оставлена намеренно — так видно, куда придёт функция,
-    // когда появится (см. «Ограничения» в README).
+    // Вторая группа под рядом: музыка. Собирается только список треков,
+    // файлы не качаются — запрос идёт с той же вкладки VK, где открыт профиль.
     const otherCaption = document.createElement('div');
     otherCaption.className = 'source-caption source-caption-next';
-    otherCaption.textContent = 'Музыка и Личные Сообщения:';
+    otherCaption.id = 'music-caption';
+    otherCaption.textContent = 'Музыка:';
 
-    // Музыка: собирается только список треков (CSV), файлы не качаются.
-    // Запрос идёт с той же вкладки VK, где открыт профиль — раздел «Музыка»
-    // открывать не нужно.
-    const music = document.createElement('button');
-    music.type = 'button';
-    music.className = 'probe-btn music-btn';
-    music.id = 'musicBtn';
-    music.textContent = 'Музыка: список (CSV)';
-    music.title = 'Собрать список треков владельца страницы и скачать CSV. Аудиофайлы не скачиваются.';
-    music.setAttribute('aria-label', 'Скачать список музыки в CSV, без аудиофайлов');
-    music.addEventListener('click', startMusicExport);
-
-    // Проверка: только журнал, ничего не скачивает. Нужна, если CSV пуст.
-    const audio = document.createElement('button');
-    audio.type = 'button';
-    audio.className = 'probe-btn';
-    audio.id = 'audioProbeBtn';
-    audio.textContent = 'Проверить запросы музыки';
-    audio.title = 'Перехватить запросы страницы к музыке и показать форму ответа в журнале. Файлы не скачиваются.';
-    audio.setAttribute('aria-label', 'Проверить запросы музыки: показать в журнале запросы VK и форму ответа');
-    audio.addEventListener('click', startAudioProbe);
-
-    sourcesEl.append(caption, row, all, otherCaption, music, audio);
-}
-
-// Запуск сбора музыки: формат csv, источник music. Остальные источники
-// сюда не подмешиваются: файлы и список — разные вещи в одном запуске.
-async function startMusicExport() {
-    await requestExport(['music'], document.getElementById('musicBtn'), 'csv');
-}
-
-// Проверка музыки: слушаем 90 секунд, раз в 3 секунды забираем перехваченное
-// и печатаем в журнал. Повторный клик начинает сессию заново — иначе после
-// истечения таймера кнопка осталась бы недоступной до переоткрытия попапа.
-let audioProbeTimer = null;
-async function startAudioProbe() {
-    const btn = document.getElementById('audioProbeBtn');
-    if (audioProbeTimer) {
-        clearInterval(audioProbeTimer);
-        audioProbeTimer = null;
+    // Четыре равноправные кнопки: каждая сразу запускает скачивание в своём
+    // формате. Никакого выбора режима — что нажали, то и скачается.
+    const formats = document.createElement('div');
+    formats.className = 'format-row';
+    formats.setAttribute('role', 'group');
+    formats.setAttribute('aria-labelledby', 'music-caption');
+    for (const format of MUSIC_FORMATS) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'music-btn format-btn';
+        btn.dataset.format = format.key;
+        btn.textContent = format.label;
+        btn.title = `Скачать список музыки в формате ${format.label}. ${format.hint}`;
+        btn.setAttribute('aria-label', `Скачать список музыки в формате ${format.label}, без аудиофайлов`);
+        btn.addEventListener('click', () => requestExport(['music'], btn, format.key));
+        formats.append(btn);
     }
-    printedNotes.clear();
-    const response = await send({ type: 'AUDIO_PROBE_START' });
-    if (response?.status === 'error') {
-        showError(response.error);
-        return;
-    }
-    btn.disabled = true;
-    btn.textContent = 'Слушаю… листайте музыку';
-    errorEl.hidden = true;
 
-    const seen = new Set();
-    let quiet = 0;
-    clearInterval(audioProbeTimer);
-    audioProbeTimer = setInterval(async () => {
-        const poll = await send({ type: 'AUDIO_PROBE_POLL' });
-        if (poll?.status === 'error' && poll.error === 'Проверка не запущена.') {
-            clearInterval(audioProbeTimer); // попап переоткрыт — прошлой сессии нет
-            audioProbeTimer = null;
-            btn.disabled = false;
-            return;
-        }
-        for (const call of poll?.calls || []) {
-            const key = `${call.method} ${call.url} ${call.body || ''}`;
-            if (seen.has(key)) continue;
-            seen.add(key);
-            appendLog({ level: 'info', text: `Аудио-запрос: ${call.method} ${call.url}${call.body ? ' | ' + call.body : ''}`, at: Date.now() });
-        }
-        // Описание формы ответа печатаем только новое: значения не выводим.
-        renderNotes(poll?.notes || []);
-        if (poll?.status === 'expired') {
-            clearInterval(audioProbeTimer);
-            audioProbeTimer = null;
-            btn.disabled = false;
-            btn.textContent = 'Проверить список музыки';
-            appendLog({
-                level: seen.size ? 'info' : 'error',
-                text: seen.size
-                    ? 'Проверка закончена. Сверху — адреса и форма ответа: по ним собираем CSV.'
-                    : 'За 90 секунд страница не сделала аудио-запросов. Откройте раздел «Музыка» и повторите.',
-                at: Date.now()
-            });
-            return;
-        }
-        if (!poll?.calls?.length && !poll?.notes?.length) quiet += 1;
-        if (quiet >= 3) {
-            quiet = 0;
-            appendLog({ level: 'info', text: 'Пока ничего — проверьте, что раздел «Музыка» открыт на этой вкладке.', at: Date.now() });
-        }
-    }, 3000);
-}
-
-// Между вызовами держим уже напечатанные заметки: тексты от формы ответа
-// повторяются от запроса к запросу, и без фильтра журнал превращается в шум.
-const printedNotes = new Set();
-function renderNotes(notes) {
-    for (const note of notes) {
-        if (printedNotes.has(note)) continue;
-        printedNotes.add(note);
-        appendLog({ level: 'info', text: `Форма ответа: ${note}`, at: Date.now() });
-    }
+    sourcesEl.append(caption, row, all, otherCaption, formats);
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
     buildButtons();
+
+    // Свёрнутый журнал по умолчанию: при обычной работе он не нужен, а место
+    // занимает. Раскрытие — один клик, состояние не сохраняется между
+    // открытиями попапа: журнал нужен в момент разбора ошибки.
+    debugBtn.addEventListener('click', () => {
+        const expand = logEl.hidden;
+        logEl.hidden = !expand;
+        debugBtn.setAttribute('aria-expanded', String(expand));
+        debugBtn.textContent = expand ? 'Debug ▾' : 'Debug';
+        if (expand) logEl.scrollTop = logEl.scrollHeight;
+    });
+
+    // Введённый id переживает закрытие попапа: пользователь не должен вбивать
+    // его заново при каждом запуске. storage.local намеренно не используем —
+    // id никуда не уходит, но и хранить его после сессии браузера незачем.
+    // Восстановленное значение надо положить в lastState: тик рисует снимок
+    // раз в секунду, и без этой правки поле «отскакивало» бы к пустому.
+    const restoreOwner = async () => {
+        try {
+            const stored = await chrome.storage.session.get('ownerInput');
+            if (stored?.ownerInput) {
+                ownerInput.value = stored.ownerInput;
+                lastState = { ...(lastState || {}), ownerInput: stored.ownerInput };
+            }
+        } catch { /* поле просто останется пустым */ }
+    };
+    await restoreOwner();
+    ownerInput.addEventListener('input', () => {
+        lastState = { ...(lastState || {}), ownerInput: ownerInput.value };
+        chrome.storage.session.set({ ownerInput: ownerInput.value }).catch(() => {});
+    });
+
     const { state, log } = await send({ type: 'GET_STATE' });
+    lastState = state;
     render(state);
     renderLog(log || []);
 
     chrome.runtime.onMessage.addListener((message) => {
-        if (message?.type === 'STATE_CHANGED') render(message.state);
+        if (message?.type === 'STATE_CHANGED') {
+            lastState = message.state;
+            render(message.state);
+        }
         if (message?.type === 'LOG_APPENDED') appendLog(message.entry);
     });
+
+    // Тик раз в секунду: перерисовывает снимок, чтобы счётчики шли, даже
+    // когда фоновые сообщения молчат. Раз в 3 секунды состояние
+    // перезапрашивается у фона: service worker в MV3 умирает через ~30 с
+    // простоя, и без перезапроса попап вечно тикает по мёртвому снимку
+    // («Подготовка… 130 с» при лимите в минуту).
+    let tick = 0;
+    setInterval(async () => {
+        tick += 1;
+        if (tick % 3 === 0) {
+            const fresh = await send({ type: 'GET_STATE' });
+            if (fresh?.state) {
+                lastState = fresh.state;
+                render(fresh.state);
+            }
+            // Фон не ответил вовсе — значит он не поднялся, и снимок
+            // устарел. Лучше сказать это прямо, чем показывать счётчик.
+            if (!fresh || fresh.status === 'error') {
+                statusEl.textContent = 'Фон расширения не отвечает — перезагрузите расширение и вкладку VK';
+            }
+        }
+        if (lastState && ['starting', 'collecting', 'packing'].includes(lastState.phase)) render(lastState);
+    }, 1000);
 });
+
+// Последний снимок состояния: нужен тику, чтобы обновлять таймеры.
+let lastState = null;
 
 function timeOf(entry) {
     return new Date(entry.at).toLocaleTimeString('ru-RU', { hour12: false });
@@ -211,13 +202,30 @@ function appendLog(entry) {
     logEl.scrollTop = logEl.scrollHeight;
 }
 
+// ownerId: число из поля ввода или null. Пустое поле — владелец берётся со
+// страницы вкладки; мусор в поле — ошибка до запуска, а не молчаливый откат.
+function readOwnerId() {
+    const text = ownerInput.value.trim();
+    if (!text) return { value: null };
+    if (!/^-?\d{1,20}$/.test(text)) {
+        return { error: 'ID должен быть числом: 639313668 для человека, -227717739 для сообщества.' };
+    }
+    return { value: Number(text) };
+}
+
 async function requestExport(sources, btn, format = FORMAT) {
+    const owner = readOwnerId();
+    if (owner.error) {
+        showError(owner.error);
+        return;
+    }
+
     setBusy(true);
     errorEl.hidden = true;
     statusEl.textContent = 'Запуск…';
     logEl.replaceChildren(); // новый запуск — чистый журнал
 
-    const response = await send({ type: 'REQUEST_START', sources, format });
+    const response = await send({ type: 'REQUEST_START', sources, format, ownerId: owner.value });
     if (response?.status === 'error') {
         showError(response.error);
         setBusy(false);
@@ -227,7 +235,10 @@ async function requestExport(sources, btn, format = FORMAT) {
 }
 
 function setBusy(busy) {
-    for (const btn of document.querySelectorAll('.source-btn, .all-btn, .probe-btn')) btn.disabled = busy;
+    // Поле id блокируется вместе с кнопками: менять владельца посреди
+    // запуска бессмысленно — он уже передан в содержимое вкладки.
+    for (const btn of document.querySelectorAll('.source-btn, .all-btn, .music-btn, .format-btn')) btn.disabled = busy;
+    ownerInput.disabled = busy;
 }
 
 function send(message) {
@@ -252,13 +263,30 @@ function render(state) {
     const busy = phase === 'starting' || phase === 'collecting' || phase === 'packing';
     setBusy(busy);
 
+    // Поле id показывает того, по кому реально идёт сбор. Фоновый снимок
+    // важнее набранного текста: во время запуска поле заблокировано, а после
+    // переоткрытия попапа в нём иначе оказалось бы пустое значение.
+    if (state.ownerOverride != null && String(state.ownerOverride) !== ownerInput.value) {
+        ownerInput.value = String(state.ownerOverride);
+    }
+
     if (phase !== 'error' && phase !== 'done') {
         statusEl.textContent = PHASE_TEXT[phase] || phase;
     }
 
+    // Живой прогресс вместо заголовка фазы: «Подготовка…» висело часами,
+    // потому что фаза не менялась, хотя сбор шёл. Теперь видно и счётчик,
+    // и сколько секунд прошло с последнего обновления — по нему отличают
+    // работу от зависания без DevTools.
     if (phase === 'collecting' || phase === 'packing') {
         const done = phase === 'packing' ? (state.packed || 0) : (state.collected || 0);
         const total = phase === 'packing' ? state.packedTotal : state.total;
+        const since = state.progressAt || state.startedAt;
+        const idleSeconds = since ? Math.round((Date.now() - since) / 1000) : null;
+        const what = state.album ? `${state.album}: ` : '';
+        statusEl.textContent = `${what}${done}${total ? ' из ' + total : ''}` +
+            `${idleSeconds != null ? ` · последнее обновление ${idleSeconds} с назад` : ''}` +
+            `${idleSeconds > 60 ? ' — похоже, сбор завис, откройте Debug' : ''}`;
         progressEl.hidden = false;
         progressEl.max = total || 1;
         progressEl.value = done;
@@ -269,15 +297,31 @@ function render(state) {
         detailsEl.hidden = true;
     }
 
+    // Пока идёт подготовка, тоже нужен отсчёт: 30 секунд ожидания скрипта
+    // вкладки иначе выглядят как тишина. Считаем от startingAt, а не от
+    // startedAt: второй относится ко всему запуску и давал ложные минуты.
+    if (phase === 'starting') {
+        const from = state.startingAt || state.startedAt;
+        const seconds = from ? Math.round((Date.now() - from) / 1000) : 0;
+        statusEl.textContent = seconds > 50
+            ? `Подготовка… ${seconds} с — страница не отвечает, ждём до минуты`
+            : `Подготовка… ${seconds} с`;
+        detailsEl.hidden = false;
+        detailsEl.textContent = 'Проверяю связь со вкладкой VK и запускаю сбор';
+    }
+
     if (phase === 'done') {
         statusEl.textContent = 'Готово. Проверьте загрузки Chrome.';
         detailsEl.hidden = false;
         detailsEl.textContent = formatDetails(state, state.packed || 0, state.packedTotal);
     }
 
+    // Ошибка раскрывает журнал сама: без него причина «сбора нет» не читается,
+    // а искать кнопку Debug в этот момент пользователь не должен.
     if (phase === 'error') {
         statusEl.textContent = PHASE_TEXT.error;
         showError(state.error || 'Неизвестная ошибка.');
+        if (logEl.hidden) debugBtn.click();
     } else {
         errorEl.hidden = true;
     }
@@ -287,6 +331,7 @@ function formatDetails(state, done, total) {
     const parts = [];
     if (state.album) parts.push(`Сейчас: ${state.album}`);
     parts.push(total ? `Фото: ${done} из ${total}` : `Собрано: ${done}`);
+    if (state.filename) parts.push(`Файл: ${state.filename}`);
     if (state.warning) parts.push(`Предупреждение: ${state.warning}`);
     return parts.join(' · ');
 }

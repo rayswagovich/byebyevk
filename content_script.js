@@ -11,7 +11,7 @@
     // старую копию скрипта, а PING у неё по-прежнему отвечает — по журналу этого
     // не видно. Меняйте число при каждой правке файла: background сверяет ответ
     // с ожидаемым и сам перезапускает вкладку.
-    const BUILD = 10;
+    const BUILD = 17;
 
     // --- Константы, сверенные с gallery-dl/extractor/vk.py ---
     // Хост берём текущий, чтобы сохранить домен сессии (vk.ru или vk.com).
@@ -61,6 +61,21 @@
     }
 
     // --- 2. Запрос к внутреннему AJAX-эндпоинту ---
+    // Тело читается байтами и декодируется по фактической кодировке: VK
+    // отдаёт страницы в windows-1251, а response.text() всегда трактует их
+    // как UTF-8 и заменяет всё нелатинское на U+FFFD («�»). Ошибка возникала
+    // ещё до записи в CSV, поэтому BOM и настройки редактора её не лечили.
+    let loggedEncoding = false;
+    async function readBody(response) {
+        const buffer = await response.arrayBuffer();
+        const { text, encoding } = P.decodeBody(buffer, response.headers.get('content-type'));
+        if (!loggedEncoding) {
+            loggedEncoding = true;
+            log('info', `Кодировка ответа: ${encoding}`);
+        }
+        return text;
+    }
+
     // Формат ответа al_photos.php: "for (;;);" + JSON, payload[1] = [owner, total, ?, [photo...]].
     // У al_audio.php формат другой: payload[0] — номер страницы, payload[1] — треки.
     // Если JSON не разобрался, в журнал popup уходит статус и начало тела —
@@ -85,7 +100,7 @@
             throw new Error('NETWORK');
         }
 
-        const text = await response.text();
+        const text = await readBody(response);
         // Логин/капча — терминальное состояние: повтор не поможет.
         const fatal = P.classifyResponse(response.status, text, response.url);
         if (fatal) {
@@ -282,7 +297,7 @@
                     credentials: 'include',
                     headers: { 'X-Requested-With': 'XMLHttpRequest', Accept: '*/*' }
                 });
-                const text = await response.text();
+                const text = await readBody(response);
                 if (!response.ok) continue;
                 // stripJsonPrefix понимает и чистый JSON, и ответ с префиксом
                 // for(;;); — второй парсер не нужен.
@@ -361,7 +376,7 @@
         ];
         for (const url of candidates) {
             const response = await fetch(url, { credentials: 'include' });
-            const html = await response.text();
+            const html = await readBody(response);
             const fatal = P.classifyResponse(response.status, html, response.url);
             if (fatal) throw new Error(fatal);
             const albums = P.extractAlbums(html, ownerId);
@@ -415,7 +430,7 @@
             body: body.toString()
         });
         if (!response.ok) return null;
-        const text = await response.text();
+        const text = await readBody(response);
         // VK оборачивает JSON в for(;;); или <!-- --> — снимаем обе обёртки.
         const json = P.stripJsonPrefix(text.replace(/^<!--/, '').replace(/-->$/, ''));
         const card = json && json.payload && json.payload[0];
@@ -509,27 +524,30 @@
     const SOURCE_KEYS = ['profile', 'saved', 'albums', 'music'];
     const SOURCE_TITLES = { profile: 'профиль', saved: 'сохранённые', albums: 'альбомы', music: 'музыка' };
 
-    // --- Сбор списка музыки ---
-    // Тот же al_audio.php, но act=load_section: имя акта взято из живого
-    // бандла VK (см. docs), а не придумано. Ответ анонимно — {"payload":[0,[]]},
-    // поэтому пустой пакет здесь значит «нет треков», а не «ошибка».
-    // access_hash нужен только для чужих плейлистов; свой список отдаётся
-    // без него, поэтому поле пустое.
-    async function fetchAudioList(ownerId, onProgress) {
+    // id текущего залогиненного пользователя из глобалов VK. Нужен, чтобы
+    // отличить «мою музыку» (type=my) от чужого профиля: для чужого owner_id
+    // VK игнорирует type=my и отвечает пустым списком.
+    // --- Сбор списка музыки (только текст, без файлов) ---
+    // al_audio.php act=load_section. Имя акта взято из живого бандла VK.
+    // Остальные параметры (type=playlist, playlist_id=-1, is_loading_all=1,
+    // пустой access_hash) — по реализациям сторонних клиентов и на живом VK
+    // НЕ подтверждены. Поэтому в журнал уходят набор полей запроса и форма
+    // первого ответа (ключи и типы, без значений): по ним видно, что угадано.
+    // Раньше здесь стоял type=my/all — значений, которых у VK нет в бандле.
+    // needUrl: формат M3U8 немыслим без ссылки на файл, поэтому её берём из
+    // того же кортежа (поле 2). Для CSV/TXT/JSON ссылка по-прежнему не нужна.
+    async function fetchAudioList(ownerId, onProgress, options = {}) {
         const all = [];
         const seen = new Set();
         let offset = 0;
         let total = null;
-        let emptyPages = 0;
-        // Пакет без новых треков — признак того, что VK отдаёт уже собранное.
-        // Раньше этот случай ловился только при известном total, и без него
-        // цикл крутился 2000 итераций по 250–600 мс — это и выглядело как
-        // «бесконечный сбор».
+        // Пакеты без новых треков подряд: VK может повторять уже собранное.
         let stalled = 0;
         const DEADLINE_MS = 120_000;
         const startedAt = Date.now();
+        const normalizeOptions = options.needUrl ? { needUrl: true } : {};
         for (let page = 0; page < 500; page += 1) {
-            if (Date.now() - startedAt > DEADLINE_MS && !all.length) {
+            if (!all.length && Date.now() - startedAt > DEADLINE_MS) {
                 return { audios: all, total, error: null, ended: 'нет ответа за 2 минуты' };
             }
             if (stalled >= 3) {
@@ -538,9 +556,12 @@
             const fields = {
                 act: 'load_section',
                 al: '1',
+                type: 'playlist',
                 owner_id: String(ownerId),
+                playlist_id: '-1', // -1 — «все аудиозаписи владельца»
                 offset: String(offset),
-                type: 'my'
+                access_hash: '',
+                is_loading_all: '1'
             };
             let data;
             try {
@@ -549,11 +570,15 @@
                 onProgress?.({ offset, total, collected: all.length, warning: error.message });
                 return { audios: all, total, error: error.message, ended: null };
             }
+            if (page === 0) {
+                log('info', `load_section: поля запроса ${Object.keys(fields).join(', ')}; ` +
+                    `форма ответа ${P.describeShape(data).slice(0, 700)}`);
+            }
+
+            const list = P.getAudioList(data) || [];
+            const paging = P.getAudioPaging(data);
             if (total == null) total = P.getAudioTotal(data);
-            const pageAudios = P.normalizeAudios(data);
-            // Сырую длину пакета считаем до дедупликации: VK может прислать
-            // уже собранные треки, но offset при этом всё равно двигается.
-            const raw = P.getAudioList(data) || [];
+            const pageAudios = P.normalizeAudios(data, normalizeOptions);
             const added = [];
             for (const audio of pageAudios) {
                 if (seen.has(audio.id)) continue;
@@ -561,33 +586,46 @@
                 all.push(audio);
                 added.push(audio);
             }
-            log('info', `load_section: offset ${offset}, новых ${added.length} из ${raw.length}` +
+            log('info', `load_section: offset ${offset}, новых ${added.length} из ${list.length}` +
                 ` (всего ${all.length}${total != null ? '/' + total : ''})` +
-                `${raw.length && !added.length ? ', повторов подряд ' + (stalled + 1) : ''}`);
+                `${paging.hasMore === null ? '' : ', hasMore=' + paging.hasMore}`);
             onProgress?.({ offset, total, collected: all.length, newCount: added.length });
-            // Пустой пакет — единственный честный признак конца: total у этого
-            // акта не документирован. Второй пустой подряд на случай, если VK
-            // отдаёт пустую страницу между блоками.
-            if (!raw.length) {
-                emptyPages += 1;
-                if (emptyPages >= 2) return { audios: all, total, error: null, ended: 'пустой пакет' };
-            } else {
-                emptyPages = 0;
+            if (page % 10 === 0 && page > 0) {
+                log('info', `Музыка: страница ${page}, offset ${offset}, собрано ${all.length}`);
             }
-            // Непустой пакет без новых треков: VK повторяет уже собранное
-            // (та же беда, что у альбомов). Считаем подряд и останавливаем.
-            if (raw.length && !added.length) {
-                stalled += 1;
-            } else if (added.length) {
-                stalled = 0;
+
+            // Пустой пакет — честный конец списка, а на первой странице ещё и
+            // главный симптом: VK отвечает так и при неверных параметрах, и
+            // без сессии, и когда музыки нет — по ответу их не различить.
+            if (!list.length) {
+                return {
+                    audios: all,
+                    total,
+                    error: null,
+                    ended: all.length ? 'пустой пакет' : 'пустой ответ на первый запрос'
+                };
             }
-            // Пакет без новых треков и без роста total — дальше только дубли.
-            if (raw.length && !added.length && total != null && all.length >= total) {
-                return { audios: all, total, error: null, ended: 'список закрыт' };
+            // Строки пришли, но ни одна не похожа на трек: формат отличается
+            // от ожидаемого. Останавливаемся сразу и говорим об этом прямо,
+            // а не крутим цикл до «3 страниц без новых».
+            if (!pageAudios.length && !all.length) {
+                log('error', `load_section: строк ${list.length}, но ни одна не распознана как трек. ` +
+                    `Форма: ${P.describeShape(list[0]).slice(0, 300)}`);
+                return { audios: all, total, error: 'UNKNOWN_FORMAT', ended: 'формат строк неизвестен' };
             }
-            // Смещение двигаем по длине сырого пакета, но не меньше единицы:
-            // VK может вернуть пустую строку, и offset тогда не сдвинется.
-            offset += raw.length || 10;
+
+            stalled = added.length ? 0 : stalled + 1;
+            if (paging.hasMore === false) {
+                return { audios: all, total, error: null, ended: 'VK: больше треков нет' };
+            }
+            if (total != null && all.length >= total) {
+                return { audios: all, total, error: null, ended: 'получено заявленное число' };
+            }
+            // offset двигаем по серверному nextOffset, если он растёт, иначе
+            // по длине пакета.
+            offset = paging.nextOffset != null && paging.nextOffset > offset
+                ? paging.nextOffset
+                : offset + list.length;
             await sleep(jitter());
         }
         return { audios: all, total, error: null, ended: 'лимит страниц' };
@@ -607,11 +645,18 @@
         }
     }
 
-    async function startExport({ sources } = {}) {
+    async function startExport({ sources, format, ownerId } = {}) {
         if (running) return { status: 'already_running' };
         const wanted = new Set(SOURCE_KEYS.filter((key) => !Array.isArray(sources) || sources.includes(key)));
 
-        const owner = detectOwner();
+        // Ручной id из попапа перекрывает страницу: пользователь просил не
+        // переключать вкладки, поэтому и владелец, и вид списка берутся из
+        // введённого числа. Тип страницы (альбом, отдельное фото) при этом
+        // не наследуется — иначе сбор пошёл бы по чужому альбому.
+        const manualId = Number.isSafeInteger(ownerId) && ownerId !== 0 ? ownerId : null;
+        const owner = manualId != null
+            ? { ownerId: manualId, kind: manualId < 0 ? 'group' : 'user', manual: true }
+            : detectOwner();
         if (!owner) {
             return { status: 'error', error: 'Не удалось определить владельца страницы. Откройте профиль или альбом VK.' };
         }
@@ -625,7 +670,9 @@
         // (probeUntil ставится там же). Если она не успела — повтор ставит.
         await installRequestProbe();
         startProbeReporter(jobId);
-        const ownerName = detectOwnerName();
+        // Имя владельца из заголовка чужой страницы — враньё: заголовок
+        // описывает того, кто открыт во вкладке, а не того, чей id введён.
+        const ownerName = owner.manual ? null : detectOwnerName();
 
         // Список с нулевым id («Сохранённые») есть и у человека, и у
         // сообщества. Текущее значение правильное только если это сообщество:
@@ -635,9 +682,12 @@
         // /album<owner>_<id> в самом URL показывает ровно один альбом — это
         // и есть намерение пользователя. /photo…?z=… — отдельное фото, его
         // перекрытие не считается; смотрим только путь без z=/w=.
-        const directAlbum = P.albumFromPagePath(location.pathname);
+        // При ручном id URL ничего не значит: он описывает другого владельца.
+        const directAlbum = owner.manual ? null : P.albumFromPagePath(location.pathname);
 
-        log('info', `Страница: ${location.host}${location.pathname}; владелец ${owner.ownerId} (${owner.kind}${owner.albumId != null ? ', альбом ' + owner.albumId : ''})`);
+        log('info', owner.manual
+            ? `Владелец из поля ввода: ${owner.ownerId} (${owner.kind}); страница ${location.host}${location.pathname} — только как источник сессии`
+            : `Страница: ${location.host}${location.pathname}; владелец ${owner.ownerId} (${owner.kind}${owner.albumId != null ? ', альбом ' + owner.albumId : ''})`);
 
         await sendToBackground({
             type: 'EXPORT_STARTED',
@@ -757,13 +807,15 @@
             // Музыка — отдельный эндпоинт и отдельный формат выдачи: здесь
             // собирается только список треков. Файлы не запрашиваются.
             if (wanted.has('music')) {
-                log('info', `Запрос списка музыки владельца ${pageOwnerId} (al_audio.php act=load_section)…`);
+                const wantUrls = format === 'm3u8';
+                log('info', `Запрос списка музыки владельца ${pageOwnerId} (al_audio.php act=load_section)` +
+                    `${wantUrls ? ', со ссылками на файлы: формат M3U8 без них пуст' : ''}…`);
                 const result = await fetchAudioList(pageOwnerId, (progress) => sendToBackground({
                     type: 'EXPORT_PROGRESS',
                     jobId,
                     album: 'Музыка (список)',
                     ...progress
-                }));
+                }), { needUrl: wantUrls });
                 log(result.audios.length ? 'info' : 'error',
                     `Музыка: треков ${result.audios.length}${result.total != null ? ' из ' + result.total : ''}` +
                     `${result.error ? ', ошибка: ' + result.error : ''}` +
@@ -858,7 +910,7 @@
         try {
             const response = await fetch(`/photo${owner}_${pid}`, { credentials: 'include' });
             if (!response.ok) return null;
-            const html = await response.text();
+            const html = await readBody(response);
             const found = [];
             const seen = new Set();
             for (const size of ['w', 'z', 'y', 'x', 'r', 'q', 'p', 'o']) {

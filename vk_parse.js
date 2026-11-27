@@ -3,6 +3,56 @@
 // (в браузере подключаются до content_script.js через manifest).
 
 (function (root) {
+    // --- Декодирование тела ответа ---
+    // Response.text() по спецификации всегда декодирует как UTF-8, игнорируя
+    // заголовок Content-Type. VK отдаёт страницы в windows-1251, поэтому все
+    // нелатинские байты превращались в U+FFFD уже до записи в CSV, и ни BOM,
+    // ни настройки редактора этот мусор не лечили.
+    function charsetOf(contentType) {
+        const match = /charset\s*=\s*"?([\w-]+)"?/i.exec(String(contentType || ''));
+        if (!match) return null;
+        const name = match[1].toLowerCase();
+        if (name === 'utf8') return 'utf-8';
+        if (name === 'cp1251' || name === 'windows1251') return 'windows-1251';
+        return name;
+    }
+
+    // Декодирование устойчиво к врущему заголовку: VK в разных ответах
+    // указывает charset неверно, и доверять ему вслепую нельзя (проверено:
+    // заголовок cp1251 на UTF-8-байтах превращал «Кино» в мусор). Поэтому
+    // решает не заголовок, а проверка байтов: сначала строгий UTF-8 —
+    // если он сработал, тело почти наверняка UTF-8; иначе windows-1251.
+    // Объявленный charset используется только как подсказка при чтении
+    // в журнал и когда ни одна строгая проверка не прошла.
+    function decodeBody(buffer, contentType) {
+        if (!buffer) return { text: '', encoding: 'пусто' };
+        const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+        const declared = charsetOf(contentType);
+
+        // Пустое тело: кодировки нет, но и ошибки тоже.
+        if (!bytes.length) return { text: '', encoding: declared || 'пусто' };
+
+        const strict = (label) => {
+            try {
+                return new TextDecoder(label, { fatal: true }).decode(bytes);
+            } catch (e) {
+                return null;
+            }
+        };
+
+        const utf8 = strict('utf-8');
+        if (utf8 != null) {
+            return { text: utf8, encoding: declared && declared !== 'utf-8' ? `utf-8 (заголовок: ${declared})` : 'utf-8' };
+        }
+        const cp = strict('windows-1251');
+        if (cp != null) {
+            return { text: cp, encoding: declared && declared !== 'windows-1251' ? `windows-1251 (заголовок: ${declared})` : 'windows-1251' };
+        }
+        // Ни одна однобайтовая кодировка не бывает «невалидной», поэтому
+        // сюда практически не попадаем; оставлено на случай экзотики.
+        return { text: new TextDecoder(declared || 'utf-8').decode(bytes), encoding: declared || 'utf-8' };
+    }
+
     // Ответ VK на al_*.php — строка вида "for (;;);{...}" или мусорный
     // префикс + JSON. Ищем первую "{" и разбираем хвост.
     function stripJsonPrefix(text) {
@@ -138,6 +188,12 @@
 
         const albums = pathname.match(/^\/albums(-?\d+)(?:\/|$)/);
         if (albums) return { ownerId: Number(albums[1]), kind: 'albums' };
+
+        // /audios123 или /audios-456 — страница «Музыка» владельца. Раньше её
+        // не знали: на ней сбор списка музыки падал с «не удалось определить
+        // владельца», хотя это самая естественная страница для него.
+        const audios = pathname.match(/^\/audios(-?\d+)(?:\/|$)/);
+        if (audios) return { ownerId: Number(audios[1]), kind: 'audios' };
 
         const profile = pathname.match(/^\/(?:id)?(\d+)(?:\/|$)/);
         if (profile) return { ownerId: Number(profile[1]), kind: 'user' };
@@ -354,11 +410,30 @@
         ACCESS_KEY: 24
     };
 
-    // Тело ответа al_audio.php: payload[0] — номер страницы (число), payload[1] —
-    // массив строк-кортежей. Проверено анонимно 25.11.2026: `{"payload":[0,[]]}`
-    // на act=load_section (пустой список без сессии), тогда как неизвестные акты
-    // отвечают payload[0] === "3".
+    // Тело ответа al_audio.php. Известны две формы:
+    //  A) reload_audios (подтверждена живым прогоном 25.11.2026):
+    //     payload[0] — число, payload[1] — массив кортежей.
+    //  B) load_section: payload[1] = [ { list: [кортежи], hasMore, nextOffset,
+    //     totalCount } ] (или сам объект). Это форма по реализациям сторонних
+    //     клиентов, на живом VK НЕ подтверждена — поэтому принимаем обе, а
+    //     форму первого ответа пишем в журнал (см. describeShape).
+    // Пустое `{"payload":[0,[]]}` не отличить от «нет треков» и «нет сессии».
+    function isAudioBlock(value) {
+        return Boolean(value) && typeof value === 'object' && !Array.isArray(value) && Array.isArray(value.list);
+    }
+
+    function getAudioBlock(data) {
+        const payload = data && data.payload;
+        if (!Array.isArray(payload)) return null;
+        const second = payload[1];
+        if (isAudioBlock(second)) return second;
+        if (Array.isArray(second) && isAudioBlock(second[0])) return second[0];
+        return null;
+    }
+
     function getAudioList(data) {
+        const block = getAudioBlock(data);
+        if (block) return block.list;
         const payload = data && data.payload;
         if (!Array.isArray(payload)) return null;
         const list = payload[1];
@@ -367,14 +442,49 @@
         return Array.isArray(payload[0]) ? payload[0] : null;
     }
 
-    // Сколько всего треков объявил сервер. Второй элемент payload[0] иногда
-    // несёт счётчик, но контракта нет: возвращаем число только если оно
-    // действительно похоже на количество, иначе null — пусть решает вызывающий.
+    // Сколько всего треков объявил сервер. Число возвращается только если
+    // оно похоже на количество, иначе null — пусть решает вызывающий.
     function getAudioTotal(data) {
+        const block = getAudioBlock(data);
+        if (block && typeof block.totalCount === 'number' && block.totalCount >= 0) return block.totalCount;
         const payload = data && data.payload;
         if (!Array.isArray(payload) || !Array.isArray(payload[2])) return null;
         const total = payload[2][0];
         return typeof total === 'number' && total >= 0 ? total : null;
+    }
+
+    // Признаки продолжения из блока формы B: hasMore (0/1/true/false) и
+    // nextOffset. Для формы A их нет — вернётся { hasMore: null, nextOffset: null }.
+    function getAudioPaging(data) {
+        const block = getAudioBlock(data);
+        if (!block) return { hasMore: null, nextOffset: null };
+        const hasMore = block.hasMore === undefined || block.hasMore === null ? null : Boolean(block.hasMore);
+        const next = block.nextOffset;
+        return {
+            hasMore,
+            nextOffset: typeof next === 'number' && Number.isFinite(next) ? next : null
+        };
+    }
+
+    // Форма значения без самих значений: ключи и типы. Нужна для журнала —
+    // по ней видно, какой формат прислал VK, и при этом в журнал не попадают
+    // ни названия треков, ни токены.
+    function describeShape(value, depth = 0) {
+        if (value === null) return 'null';
+        if (Array.isArray(value)) {
+            if (!value.length) return 'array(0)';
+            if (depth >= 5) return 'array(' + value.length + ')';
+            // Первые три элемента: у payload первый — просто число, а
+            // интересное (объект со списком) лежит вторым.
+            const parts = value.slice(0, 3).map((item) => describeShape(item, depth + 1));
+            return 'array(' + value.length + ')[' + parts.join(', ') + (value.length > 3 ? ', …' : '') + ']';
+        }
+        if (typeof value === 'object') {
+            const keys = Object.keys(value).slice(0, 12);
+            if (depth >= 5) return 'object(' + keys.length + ')';
+            return '{' + keys.map((key) => key + ':' + describeShape(value[key], depth + 1)).join(',') + '}';
+        }
+        return typeof value;
     }
 
     // Строки-«заглушки» VK: пустой массив, null или строка вместо кортежа.
@@ -404,9 +514,10 @@
             .trim();
     }
 
-    // Нормализация кортежа в объект. Ссылку на mp3 сохраняем строкой, но
-    // никуда не запрашиваем: цель — список, а не файлы.
-    function normalizeAudios(data) {
+    // Нормализация кортежа в объект. Ссылку на файл берём, только если её
+    // явно попросили (needUrl): списку для переноса она не нужна, а файлу
+    // M3U8 без неё нечего воспроизводить.
+    function normalizeAudios(data, options = {}) {
         const list = getAudioList(data);
         if (!list) return [];
         const audios = [];
@@ -419,7 +530,7 @@
             if (seen.has(key)) continue;
             seen.add(key);
             const duration = Number(raw[AUDIO_FIELD.DURATION]);
-            audios.push({
+            const audio = {
                 // Полный id в том виде, в каком его ждёт act=reload_audios:
                 // owner_id_id_access_hash.
                 id: key,
@@ -431,43 +542,130 @@
                 duration: Number.isFinite(duration) ? duration : 0,
                 album: unescapeAudioText(raw[AUDIO_FIELD.ALBUM]),
                 albumId: raw[AUDIO_FIELD.ALBUM_ID] ?? null,
-                subtitle: unescapeAudioText(raw[AUDIO_FIELD.SUBTITLE]),
-                // Ссылка на файл нужна только чтобы записать её в CSV.
-                url: typeof raw[AUDIO_FIELD.URL] === 'string' ? raw[AUDIO_FIELD.URL] : '',
-                coverUrl: typeof raw[AUDIO_FIELD.COVER_URL] === 'string' ? raw[AUDIO_FIELD.COVER_URL] : ''
-            });
+                subtitle: unescapeAudioText(raw[AUDIO_FIELD.SUBTITLE])
+                // Обложку не сохраняем никогда: для списка она не нужна.
+            };
+            if (options.needUrl) {
+                const url = raw[AUDIO_FIELD.URL];
+                audio.url = typeof url === 'string' ? url : '';
+            }
+            audios.push(audio);
         }
         return audios;
     }
 
-    // Строка CSV по RFC 4180: разделитель «;» — файл открывают в Excel
-    // с русской локалью, а запятая встречается в названиях постоянно.
+    // Форматы выгрузки списка музыки. Все четыре собираются из одного
+    // нормализованного объекта, поэтому разбор и выгрузка не разъезжаются.
+    const AUDIO_FORMATS = ['csv', 'txt', 'json', 'm3u8'];
+
+    // Полная подпись трека: «Исполнитель — Название». У VK имя исполнителя
+    // часто уже в названии, поэтому дубли не склеиваем повторно.
+    function audioLabel(audio) {
+        const performer = String(audio.performer || '').trim();
+        const title = String(audio.title || '').trim();
+        if (!performer) return title || 'Без названия';
+        if (!title) return performer;
+        if (title.toLowerCase().startsWith(performer.toLowerCase())) return title;
+        return performer + ' — ' + title;
+    }
+
+    // Секунды в M3U8-вид EXTINF: чч:мм:сс, а не проценты.
+    function m3u8Duration(seconds) {
+        const total = Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds) : -1;
+        return String(total);
+    }
+
+    // TXT: по строке на трек, без заголовков и разделителей — файл читают
+    // глазами и тащат в поиск другого сервиса.
+    function audiosToTxt(audios) {
+        const lines = audios.map((audio) => {
+            const album = audio.album ? ` [${audio.album}]` : '';
+            return audioLabel(audio) + album;
+        });
+        return lines.join('\r\n') + (lines.length ? '\r\n' : '');
+    }
+
+    // JSON: объект, а не голый массив — в нём есть место для служебных полей
+    // (время выгрузки добавлено вызывающим) без ломки разбора.
+    function audiosToJson(audios, options = {}) {
+        const payload = {
+            format: 'byebyevk-music',
+            exportedAt: options.exportedAt || null,
+            count: audios.length,
+            tracks: audios.map((audio, index) => ({
+                position: index + 1,
+                id: audio.id,
+                performer: audio.performer,
+                title: audio.title,
+                album: audio.album || null,
+                duration: audio.duration || null,
+                subtitle: audio.subtitle || null
+            }))
+        };
+        return JSON.stringify(payload, null, 2) + '\n';
+    }
+
+    // M3U8: плейлист, который понимают плееры. Файл без ссылок на треки
+    // бесполезен: EXTINF с одной подписью плеер пропустит молча, поэтому
+    // строки с пустым url не пишутся вовсе, а их число уходит в комментарий.
+    function audiosToM3u8(audios, options = {}) {
+        const header = ['#EXTM3U', '#PLAYLIST:' + (options.playlistName || 'VK Music')];
+        const lines = [...header];
+        let written = 0;
+        let skipped = 0;
+        for (const audio of audios) {
+            const url = String(audio.url || '').trim();
+            if (!/^https?:\/\//i.test(url)) {
+                skipped += 1;
+                continue;
+            }
+            lines.push(`#EXTINF:${m3u8Duration(audio.duration)},` + audioLabel(audio).replace(/\r?\n/g, ' '));
+            lines.push(url);
+            written += 1;
+        }
+        if (skipped) lines.push('#' + ' Без ссылки на файл пропущено треков: ' + skipped);
+        return lines.join('\n') + '\n';
+    }
+
+    // Единая точка выгрузки: формат выбирает вызывающий, а MIME-тип, имя файла
+    // и расширение берутся отсюда же, чтобы offscreen их не выдумывал.
+    const AUDIO_FORMAT_INFO = {
+        csv: { mime: 'text/csv;charset=utf-8', ext: 'csv', name: 'CSV (таблица Excel)' },
+        txt: { mime: 'text/plain;charset=utf-8', ext: 'txt', name: 'TXT (по строке на трек)' },
+        json: { mime: 'application/json;charset=utf-8', ext: 'json', name: 'JSON (со всеми полями)' },
+        m3u8: { mime: 'application/vnd.apple.mpegurl;charset=utf-8', ext: 'm3u8', name: 'M3U8 (плейлист со ссылками)' }
+    };
+
+    function audiosToText(audios, format, options = {}) {
+        switch (format) {
+            case 'txt': return audiosToTxt(audios, options);
+            case 'json': return audiosToJson(audios, options);
+            case 'm3u8': return audiosToM3u8(audios, options);
+            default: return audiosToCsv(audios, options);
+        }
+    }
+
+    // Строка CSV по RFC 4180. Разделитель — точка с запятой: в русской
+    // локали Excel считает запятую десятичным разделителем и сваливает
+    // колонки в одну.
     function csvCell(value) {
         const text = value == null ? '' : String(value);
         return /[";\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
     }
 
-    function audiosToCsv(audios) {
-        const header = ['Исполнитель', 'Название', 'Длительность', 'мм:сс', 'Альбом', 'Подпись', 'ID', 'Владелец', 'Ссылка'];
-        const rows = [header.join(';')];
+    // Формат для переноса списка: заголовки по-русски, три колонки —
+    // исполнитель, название, альбом. BOM обязателен: без него Excel на
+    // Windows открывает файл в системной кодировке (cp1251) и превращает
+    // кириллицу UTF-8 в нечитаемый набор символов. Импортёры плейлистов
+    // BOM игнорируют, поэтому лишним он не будет.
+    function audiosToCsv(audios, options = {}) {
+        const headers = options.headers || ['Исполнитель', 'Название', 'Альбом'];
+        const delimiter = options.delimiter || ';';
+        const rows = [headers.map(csvCell).join(delimiter)];
         for (const audio of audios) {
-            const seconds = audio.duration || 0;
-            const mmss = seconds
-                ? `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`
-                : '';
-            rows.push([
-                audio.performer,
-                audio.title,
-                seconds,
-                mmss,
-                audio.album,
-                audio.subtitle,
-                audio.id,
-                audio.ownerId,
-                audio.url
-            ].map(csvCell).join(';'));
+            rows.push([audio.performer, audio.title, audio.album].map(csvCell).join(delimiter));
         }
-        return '\uFEFF' + rows.join('\r\n') + '\r\n'; // BOM: Excel иначе ломает кириллицу
+        return '\uFEFF' + rows.join('\r\n') + '\r\n';
     }
 
     // /album<owner>_<id> и /photo<owner>_<id> в ссылках VK часто теряют минус:
@@ -492,6 +690,8 @@
     }
 
     const api = {
+        charsetOf,
+        decodeBody,
         stripJsonPrefix,
         getTotal,
         getPhotoPageInfo,
@@ -506,8 +706,17 @@
         buildListParam,
         getAudioList,
         getAudioTotal,
+        getAudioPaging,
+        describeShape,
         normalizeAudios,
         audiosToCsv,
+        audiosToTxt,
+        audiosToJson,
+        audiosToM3u8,
+        audiosToText,
+        AUDIO_FORMATS,
+        AUDIO_FORMAT_INFO,
+        audioLabel,
         detectOwner,
         classifyResponse,
         negateCommunityOwner,

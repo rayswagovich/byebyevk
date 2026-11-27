@@ -6,7 +6,7 @@
     <title>ByeByeVK Exporter</title>
     <style>
         body { font-family: system-ui, sans-serif; padding: 10px; width: 300px; margin: 0; }
-        h2 { margin: 0 0 4px; font-size: 15px; }
+        h2 { margin: 0 0 6px; font-size: 15px; }
         p { font-size: 11px; color: #444; margin: 0 0 8px; }
         button {
             padding: 7px 4px; background-color: #007bff; color: #fff;
@@ -15,19 +15,27 @@
         button:hover:not(:disabled) { background-color: #0056b3; }
         button:disabled { background-color: #ccc; cursor: not-allowed; }
         button:focus-visible { outline: 3px solid #003f8c; outline-offset: 2px; }
+        /* Поле id вместо подзаголовка: страницу скачивания выбирает пользователь,
+           а вкладка VK остаётся только источником сессии. */
+        .id-row { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; }
+        .id-row label { font-size: 11px; color: #444; white-space: nowrap; }
+        #ownerId {
+            flex: 1 1 auto; min-width: 0; padding: 5px 6px; font-size: 12px;
+            border: 1px solid #ccc; border-radius: 6px; font-family: inherit;
+        }
+        #ownerId:focus-visible { outline: 2px solid #003f8c; outline-offset: 1px; }
+        #ownerId::placeholder { color: #999; }
         /* Подпись группы над рядом источников. */
         .source-caption { font-size: 12px; font-weight: 600; color: #333; margin-bottom: 4px; }
         /* Подпись второй группы — под общей кнопкой, отдельным блоком. */
         .source-caption-next { margin-top: 12px; padding-top: 8px; border-top: 1px solid #e5e5e5; }
-        /* Пока единственная функция второй группы — проверка, не выгрузка. */
-        .probe-btn {
-            display: block; width: 100%; padding: 7px; margin-top: 6px; font-size: 12px;
-            background-color: #6c757d;
-        }
-        .probe-btn:hover:not(:disabled) { background-color: #565e64; }
         /* Сбор списка музыки — рабочая кнопка, а не диагностика. */
         .music-btn { background-color: #1a7f37; font-weight: 600; }
         .music-btn:hover:not(:disabled) { background-color: #14682c; }
+        /* Четыре формата списка музыки: каждая кнопка сразу скачивает в своём
+           формате, поэтому ни выбранного состояния, ни отдельной подписи нет. */
+        .format-row { display: flex; gap: 6px; margin-top: 6px; }
+        .format-btn { flex: 1 1 0; min-width: 0; padding: 8px 2px; font-size: 12px; }
         /* Три источника — одним рядом равных кнопок, без карточек вокруг:
            полные названия и пояснения уходят в title/aria-label. */
         .source-row { display: flex; gap: 6px; }
@@ -42,6 +50,13 @@
         progress { width: 100%; height: 8px; margin-top: 6px; }
         #error { color: #b00020; margin-top: 6px; font-size: 13px; }
         .details { color: #666; font-size: 12px; }
+        /* Debug: журнал свёрнут по умолчанию — при обычной работе он не нужен,
+           но при ошибке открывается одним кликом, без DevTools. */
+        .debug-btn {
+            display: block; width: 100%; margin-top: 10px; padding: 5px; font-size: 11px;
+            background-color: #f0f0f0; color: #333; border: 1px solid #ddd;
+        }
+        .debug-btn:hover:not(:disabled) { background-color: #e6e6e6; }
         #log {
             margin-top: 6px; max-height: 150px; overflow-y: auto;
             font: 11px/1.45 ui-monospace, Consolas, monospace;
@@ -54,7 +69,15 @@
 </head>
 <body>
     <h2>ByeByeVK Exporter</h2>
-    <p>Скачать фото через открытую сессию VK на активной вкладке.</p>
+
+    <!-- Поле id вместо подзаголовка: страницу скачивания выбирает пользователь.
+         Пустое поле — работаем по той странице VK, что открыта во вкладке. -->
+    <div class="id-row">
+        <label for="ownerId">ID:</label>
+        <input id="ownerId" type="text" inputmode="numeric" autocomplete="off" spellcheck="false"
+               placeholder="как на вкладке (vk.ru/…)"
+               title="ID владельца: 639313668 для человека, -227717739 для сообщества. Пусто — берётся со страницы вкладки.">
+    </div>
 
     <!-- Три источника одним рядом под подписью, общая кнопка — полосой под ним. -->
     <div id="sources"></div>
@@ -65,8 +88,10 @@
     <div id="details" class="details" hidden></div>
     <div id="error" role="alert" hidden></div>
 
-    <!-- Журнал шагов: видно, на каком запросе экспорт застрял. -->
-    <div id="log" role="log" aria-live="polite" aria-label="Журнал экспорта"></div>
+    <!-- Журнал шагов спрятан: видно, на каком запросе экспорт застрял, но
+         только когда это действительно нужно. -->
+    <button type="button" id="debugBtn" class="debug-btn" aria-expanded="false" aria-controls="log">Debug</button>
+    <div id="log" role="log" aria-live="polite" aria-label="Журнал экспорта" hidden></div>
 
     <script src="popup.js"></script>
 </body>

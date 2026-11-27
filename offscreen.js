@@ -178,10 +178,10 @@ function download({ blobUrl, filename }) {
 
 // Формат один — ZIP-архив с фото выбранного источника.
 async function pack(jobId, { sources = [], format = 'zip', audios = null } = {}) {
-    // Список музыки: файлы не качаются, архив не нужен — отдаём один CSV.
-    // Скачивание идёт тем же путём (<a download> + blob URL), что и архив:
-    // chrome.downloads в offscreen недоступен.
-    if (format === 'csv') return packCsv(jobId, audios || []);
+    // Список музыки: файлы не качаются, архив не нужен — отдаём один текстовый
+    // файл в выбранном формате. Скачивание идёт тем же путём (<a download> +
+    // blob URL), что и архив: chrome.downloads в offscreen недоступен.
+    if (format !== 'zip') return packAudioList(jobId, audios || [], format);
     // Всё в try/finally: при исключении на любом шаге SW должен узнать об этом,
     // иначе прогресс-бар остаётся навсегда в фазе «упаковка».
     let heartbeat = null;
@@ -325,16 +325,31 @@ function reportProgress(packed, total, jobId) {
     }).catch(() => {});
 }
 
-// Только список треков: один CSV-файл, ни одного запроса к CDN. Строки CSV
-// собирает vk_parse.js — там же лежит карта полей кортежа, чтобы разбор и
-// выгрузка не разъезжались.
-async function packCsv(jobId, audios) {
-    log('info', `Список музыки: треков ${audios.length}, файлы не скачиваются`);
+// Только список треков: один файл, ни одного запроса к CDN. Строки собирает
+// vk_parse.js — там же лежит карта полей кортежа, чтобы разбор и выгрузка не
+// разъезжались. Форматов четыре (CSV, TXT, JSON, M3U8) и различаются они
+// ровно именем сериализатора, MIME-типом и расширением.
+async function packAudioList(jobId, audios, format) {
+    const P = globalThis.ByeByeVKParse;
+    const info = P?.AUDIO_FORMAT_INFO?.[format] || P.AUDIO_FORMAT_INFO.csv;
+    log('info', `Список музыки: треков ${audios.length}, формат ${format}, файлы не скачиваются`);
     if (!audios.length) throw new Error('Список музыки пуст — собирать нечего.');
 
-    const csv = globalThis.ByeByeVKParse.audiosToCsv(audios);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-    const filename = `byebyevk-music-${new Date().toISOString().slice(0, 10)}.csv`;
+    const text = P.audiosToText(audios, format, {
+        exportedAt: new Date().toISOString(),
+        playlistName: 'VK Music'
+    });
+    // M3U8 без единой ссылки — пустой файл: плеер его просто не откроет, а
+    // пользователь не поймёт, почему. Честнее сказать это прямо, чем отдать
+    // плейлист с одними комментариями.
+    let written = audios.length;
+    if (format === 'm3u8') {
+        written = Math.floor(text.split('\n').filter((line) => /^https?:\/\//i.test(line)).length);
+        if (!written) throw new Error('В ответе VK не нашлось ни одной ссылки на файл — M3U8 собрать нельзя. Выберите CSV или TXT.');
+    }
+
+    const blob = new Blob([text], { type: info.mime });
+    const filename = `byebyevk-music-${new Date().toISOString().slice(0, 10)}.${info.ext}`;
 
     chrome.runtime.sendMessage({
         target: 'background',
@@ -343,9 +358,9 @@ async function packCsv(jobId, audios) {
         blobUrl: URL.createObjectURL(blob),
         filename,
         photoCount: audios.length,
-        failedCount: 0
+        failedCount: audios.length - written
     }).catch(() => {});
-    return { status: 'ok', photoCount: audios.length, failedCount: 0 };
+    return { status: 'ok', photoCount: audios.length, failedCount: audios.length - written };
 }
 
 // Простой пул с ограничением параллельности — 20k запросов разом положат и
