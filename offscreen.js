@@ -9,6 +9,19 @@ const DB_STORE = 'photos';
 // Журнал упаковки. Попап не может слушать offscreen напрямую, поэтому
 // пересылаем туда же, куда content script: через SW в storage.session.
 let logJobId = null;
+// Отмена упаковки. Прервать уже начатый fetch или запись в архив нельзя,
+// поэтому проверяем метку между фото и после каждой загрузки: так отмена
+// срабатывает за доли секунды, а не после всего архива.
+let cancelRequested = false;
+class Cancelled extends Error {
+    constructor() {
+        super('CANCELLED');
+        this.cancelled = true;
+    }
+}
+function cancelCheckpoint() {
+    if (cancelRequested) throw new Cancelled();
+}
 function log(level, text) {
     console.log(`ByeByeVK(offscreen) [${level}]: ${text}`);
     chrome.runtime.sendMessage({ type: 'LOG', jobId: logJobId, level, text }, () => void chrome.runtime.lastError);
@@ -41,6 +54,9 @@ function deliver(photoId, payload) {
 }
 
 function waitForPhoto(photoId) {
+    // Отменённая операция не должна ждать партии: обработчик CANCEL уже
+    // разбудил ожидающих, а новые ожидания сразу получают отказ.
+    if (cancelRequested) return Promise.resolve({ error: 'CANCELLED: операция отменена' });
     if (photoInbox.has(photoId)) {
         const payload = photoInbox.get(photoId);
         photoInbox.delete(photoId);
@@ -140,11 +156,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         return;
     }
 
+    // Отмена от фона: снимаем ожидание фото и останавливаем циклы.
+    // Ответ уходит сразу — ждать фактической остановки незачем: состояние
+    // в фоне уже переведено в «отменено».
+    if (message?.target === 'offscreen' && message?.type === 'CANCEL') {
+        cancelRequested = true;
+        // Ожидающие партии фото должны проснуться: иначе pack() провисит
+        // две минуты на waitForPhoto, хотя отменять уже нечего.
+        for (const photoId of [...photoWaiters.keys()]) deliver(photoId, { error: 'CANCELLED: операция отменена' });
+        sendResponse({ status: 'ok' });
+        return;
+    }
+
     if (message?.target !== 'offscreen' || message?.type !== 'PACK') return;
     logJobId = message.jobId;
+    // Новый запуск снимает прошлую отмену: метка относится к одному прогону.
+    cancelRequested = false;
     pack(message.jobId, message)
         .then(sendResponse)
         .catch((error) => {
+            // Отмена — не сбой: разбирать её как «упаковка провалена» значит
+            // перебить в попапе сообщение «Операция отменена».
+            if (error?.cancelled) {
+                log('info', 'Упаковка остановлена по отмене.');
+                sendResponse({ status: 'cancelled' });
+                return;
+            }
             console.error('ByeByeVK(offscreen): упаковка провалена', error);
             const text = String(error.message || error);
             log('error', `Упаковка провалена: ${text}`);
@@ -239,6 +276,8 @@ async function pack(jobId, { sources = [], format = 'zip', audios = null } = {})
     const entries = new Array(photos.length);
     let done = 0;
     await runPool(photos, DOWNLOAD_CONCURRENCY, async (photo, index) => {
+        // Отмена между фото: текущий fetch доигрывается, следующий не стартует.
+        cancelCheckpoint();
         const entry = { arrayBuffer: null, id: photo.id, url: photo.url, error: null };
         let lastError = null;
         for (let attempt = 0; attempt < 3 && !entry.arrayBuffer; attempt += 1) {
@@ -273,6 +312,9 @@ async function pack(jobId, { sources = [], format = 'zip', audios = null } = {})
     }
 
     for (const [index, entry] of entries.entries()) {
+        // Запись в архив неделима, а между файлами отмену ловим: иначе после
+        // нажатия «Отмена» пришлось бы ждать всего архива.
+        cancelCheckpoint();
         if (entry.arrayBuffer) {
             // Имя зависит от реального типа файла — он уже известен.
             const name = uniqueName(photos[index], entry.arrayBuffer, usedNames, sourcesDir);

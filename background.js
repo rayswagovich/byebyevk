@@ -46,6 +46,14 @@ async function handleMessage(message, sender) {
         case 'EXPORT_ERROR':
             return onError(message);
 
+        case 'EXPORT_ABORT':
+            // Ошибка до старта сбора: jobId ещё нет, и проверять его не с чем.
+            // Ставим ошибку прямо — иначе попап висит в «Подготовка…», пока
+            // его не снимет сторож.
+            await disarmGuard();
+            await setState({ phase: 'error', error: String(message.error || 'Не удалось начать сбор.') });
+            return { status: 'ok' };
+
         case 'PROBE_INSTALL':
             return onProbeInstall(message);
 
@@ -88,9 +96,49 @@ async function handleMessage(message, sender) {
             await reapStaleState();
             return { state: await getState(), log: await getLog() };
 
+        case 'CANCEL':
+            return cancelExport();
+
         default:
             return { status: 'ignored' };
     }
+}
+
+// Отмена операции: останавливаем сбор и упаковку, чистим за собой.
+// Прервать чужой обработчик извне нельзя — контент-скрипт проверяет
+// cancelJobId перед каждым запросом к VK, а offscreen — между фото.
+async function cancelExport() {
+    const state = await getState();
+    if (!state || !['starting', 'collecting', 'packing'].includes(state.phase)) {
+        // Нечего отменять: попап мог нажать кнопку в момент завершения.
+        return { status: 'ok', cancelled: false };
+    }
+
+    // Метка отмены: по ней работающий сбор поймёт, что пора остановиться.
+    const cancelJobId = state.jobId || state.logJobId || 'starting';
+    await chrome.alarms.clear(GUARD_ALARM);
+    await setState({
+        phase: 'error',
+        error: 'Операция отменена.',
+        cancelled: true,
+        cancelJobId,
+        // Хвосты запуска гасим: иначе часть проверок считала бы сбор живым.
+        probeUntil: null,
+        finishedAt: Date.now()
+    });
+
+    // Вкладке говорим отдельно: она сбрасывает `running` и прекращает
+    // запросы в цикле. Ошибку доставки не показываем — состояние уже
+    // переведено, а закрытая вкладка ничего не сломает.
+    const tabId = state.exportTabId ?? state.tabId;
+    if (tabId != null && await tabExists(tabId)) {
+        chrome.tabs.sendMessage(tabId, { type: 'CANCEL_EXPORT', cancelJobId }).catch(() => {});
+    }
+    // Offscreen ждёт фото партиями: без этого он провисит до таймаута.
+    chrome.runtime.sendMessage({ target: 'offscreen', type: 'CANCEL', cancelJobId }).catch(() => {});
+    await closeOffscreen();
+    await onLog({ jobId: state.jobId, level: 'info', text: 'Операция отменена пользователем.' });
+    return { status: 'ok', cancelled: true };
 }
 
 // --- Управление состоянием ---
@@ -165,6 +213,17 @@ const AUDIO_FORMATS = ['csv', 'txt', 'json', 'm3u8'];
 const FORMATS = ['zip', ...AUDIO_FORMATS];
 // Источники, которые дают файлы: только их результаты попадают в архив.
 const PHOTO_SOURCES = ['profile', 'saved', 'albums'];
+
+// Сколько ждём, пока страница начнёт сбор. Раньше здесь была минута, и она же
+// была сроком для всех: даже когда владельца заведомо не определить (открыта
+// лента или чужой раздел, поле ID пустое), пользователь минуту смотрел на
+// «Подготовка…». Теперь десять секунд — этого хватает на инъекцию скрипта и
+// ответ вкладки, а дальше лучше сразу сказать, что нужно сделать.
+const START_TIMEOUT_MS = 10_000;
+const NEED_OWNER_MESSAGE = 'Не удалось определить, чьи данные скачивать. '
+    + 'Откройте вкладку с профилем или альбомом VK (vk.ru/photos<id>, vk.ru/album<id>_<id>) '
+    + 'либо введите ID владельца в поле под заголовком — например 639313668 для человека '
+    + 'или -227717739 для группы.';
 
 // Владелец из поля попапа. Попап — недоверенный ввод, поэтому принимаем
 // только целое число (у сообществ со знаком минус) и ничего больше: запрос
@@ -257,7 +316,7 @@ async function requestStart({ sources, format, ownerId } = {}) {
     // Сторож на будильнике, а не на setTimeout: воркер убивает MV3 через
     // ~30 с простоя, и таймер в памяти умирает вместе с ним — фаза «starting»
     // оставалась навсегда. chrome.alarms живёт вне воркера и поднимает его.
-    await armGuard(60_000);
+    await armGuard(START_TIMEOUT_MS);
 
 
     try {
@@ -268,37 +327,15 @@ async function requestStart({ sources, format, ownerId } = {}) {
         // этого ответить некому. Разово инжектировать нельзя: манифестный
         // тогда будет остановлен гардом и не запустит сбор после навигации.
         if (reloaded) await waitForContentScript(tab.id);
-        // Кто вошёл в этом браузере. Нужно только для ручного id: у сообщества
-        // и человека номера не пересекаются, но минус в ссылке VK пишет не
-        // всегда, и по одному числу отличить «моё сообщество» от «человека
-        // с тем же номером» нельзя. Пусто — ручной id не принимается ни для
-        // фото (проверка не пройдёт), ни молча как чужой владелец.
-        let currentUserId = null;
-        if (manualOwner != null) {
-            const answer = await withTimeout(
-                chrome.tabs.sendMessage(tab.id, { type: 'CURRENT_USER' }, { frameId: 0 }),
-                5_000,
-                'страница не ответила на запрос пользователя'
-            ).catch(() => null);
-            currentUserId = Number(answer?.userId) || null;
-            // Идём по альбому открытой страницы: это адрес VK, и он важнее
-            // ручного числа — в нём номер понятен без догадок.
-            if (manualOwner > 0 && currentUserId == null) {
-                await onLog({
-                    jobId: (await getState())?.logJobId,
-                    level: 'info',
-                    text: 'Кто вошёл в VK, определить не удалось — ручной id смотрю по адресу страницы.'
-                });
-            }
-        }
         // Ответ может не прийти вовсе (скрипт вкладки не ответил) — тогда
         // сообщение повисло бы навсегда, а пользователь ждал бы молчаливо.
+        // Срок тот же, что у сторожа: раз ждать секунды, то везде одинаково.
         const response = await withTimeout(chrome.tabs.sendMessage(tab.id, {
             type: 'START_EXPORT',
             sources: chosen,
             format: fmt,
             ownerId: manualOwner
-        }), 15_000, 'страница не ответила на запуск');
+        }), START_TIMEOUT_MS, NEED_OWNER_MESSAGE);
         await disarmGuard();
         // Страница отвечает сразу и собирает следом: терминальные ошибки
         // (нет доступа, капча) приходят отдельным EXPORT_ERROR.
@@ -310,10 +347,19 @@ async function requestStart({ sources, format, ownerId } = {}) {
         return { status: 'started', tabId: tab.id };
     } catch (error) {
         await disarmGuard();
-        // Реальная причина иначе теряется: «перезагрузите вкладку» не отличает
-        // выключенный скрипт от молчащего ответа.
-        await setState({ phase: 'error', error: String(error.message || error) });
-        return { status: 'error', error: 'Не удалось связаться со страницей: ' + String(error.message || error) + '. Перезагрузите вкладку VK и повторите.' };
+        const reason = String(error.message || error);
+        // Владельца не определить (страница не профиль и не альбом, поле ID
+        // пустое) — это не зависание, а понятная ошибка. Говорим об этом
+        // ровно через START_TIMEOUT_MS, а не тянем минуту: ждать нечего,
+        // исправлять нужно пользователю.
+        const isOwnerProblem = reason === NEED_OWNER_MESSAGE;
+        await setState({ phase: 'error', error: isOwnerProblem ? NEED_OWNER_MESSAGE : reason });
+        return {
+            status: 'error',
+            error: isOwnerProblem
+                ? NEED_OWNER_MESSAGE
+                : 'Не удалось связаться со страницей: ' + reason + '. Перезагрузите вкладку VK и повторите.'
+        };
     }
 }
 
@@ -349,7 +395,7 @@ async function getActiveVkTab(directAlbum, ignoreUrl = false) {
 // Отпечаток content_script.js. Должен совпадать с BUILD в нём: вкладка,
 // открытая до перезагрузки расширения, отвечает на PING старой копией, и без
 // сверки работают старые правила сбора — молча.
-const EXPECTED_BUILD = 18;
+const EXPECTED_BUILD = 22;
 
 // Ждёт, пока обновлённая вкладка отдаст PING нужной сборки.
 async function waitForContentScript(tabId) {
@@ -461,14 +507,19 @@ async function runGuard() {
     const phase = state.phase;
     if (phase === 'starting') {
         const since = state.startingAt || state.startedAt || Date.now();
-        if (Date.now() - since > 60_000) {
+        // Тот же срок, что у запуска: подготовка либо уже закончилась, либо
+        // владельца не определить — держать фазу дольше незачем.
+        if (Date.now() - since > START_TIMEOUT_MS) {
             await setState({
                 phase: 'error',
-                error: 'Подготовка не завершилась: страница VK не ответила на запуск. '
-                    + 'Перезагрузите вкладку VK и нажмите кнопку ещё раз.'
+                // Поле ID пустое — значит подсказка про него по делу.
+                error: state.ownerOverride == null
+                    ? NEED_OWNER_MESSAGE
+                    : 'Подготовка не завершилась: страница VK не ответила на запуск. '
+                        + 'Перезагрузите вкладку VK и нажмите кнопку ещё раз.'
             });
         } else {
-            await armGuard(60_000);
+            await armGuard(START_TIMEOUT_MS);
         }
         return;
     }
@@ -503,7 +554,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // Брошенное состояние: фаза висит в хранилище, но владельца процесса уже нет
 // (service worker уснул). Сроки те же, что у сторожа, но проверяются при
 // открытии попапа — это работает даже если будильник не успел сработать.
-const STALE_MS = { starting: 60_000, collecting: 180_000, packing: 90_000 };
+const STALE_MS = { starting: START_TIMEOUT_MS, collecting: 180_000, packing: 90_000 };
 
 async function reapStaleState() {
     const state = await getState();
@@ -518,7 +569,9 @@ async function reapStaleState() {
     await setState({
         phase: 'error',
         error: state.phase === 'starting'
-            ? 'Подготовка оборвалась: страница VK не ответила. Перезагрузите вкладку VK и повторите.'
+            ? (state.ownerOverride == null
+                ? NEED_OWNER_MESSAGE
+                : 'Подготовка оборвалась: страница VK не ответила. Перезагрузите вкладку VK и повторите.')
             : state.phase === 'collecting'
                 ? 'Сбор оборвался: вкладка VK перестала отвечать. Проверьте журнал и повторите.'
                 : 'Упаковка оборвалась: проверьте журнал.'

@@ -9,6 +9,7 @@ const detailsEl = document.getElementById('details');
 const errorEl = document.getElementById('error');
 const logEl = document.getElementById('log');
 const debugBtn = document.getElementById('debugBtn');
+const cancelBtn = document.getElementById('cancelBtn');
 const ownerInput = document.getElementById('ownerId');
 
 // Три источника — ровно то, что просил пользователь: фото профиля,
@@ -21,6 +22,11 @@ const SOURCES = [
 ];
 
 const FORMAT = 'zip';
+
+// Сколько попап показывает «Подготовка…». Держим синхронно с START_TIMEOUT_MS
+// в background.js: разойтись они не сломают ничего, но текст «скоро покажу
+// причину» начнёт врать.
+const START_SECONDS = 10;
 
 // Четыре формата списка музыки. Файлы треков не скачиваются ни в одном из
 // них — различается только вид файла со списком.
@@ -133,6 +139,23 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     };
     await restoreOwner();
+
+    // Отмена: кнопка живёт всё время, но нажать её можно только во время
+    // операции (это же решает setBusy). После нажатия сразу гасим её сами —
+    // ждать ответа фона незачем, а повторные клики только слали бы лишние
+    // сообщения. Окончательное состояние всё равно придёт снимком.
+    cancelBtn.addEventListener('click', async () => {
+        cancelBtn.disabled = true;
+        const answer = await send({ type: 'CANCEL' });
+        if (answer?.status === 'error') {
+            showError('Отменить не удалось: ' + answer.error);
+            // Вернём кнопку: операция, скорее всего, всё ещё идёт.
+            cancelBtn.disabled = false;
+            return;
+        }
+        statusEl.textContent = 'Отмена…';
+    });
+
     ownerInput.addEventListener('input', () => {
         lastState = { ...(lastState || {}), ownerInput: ownerInput.value };
         send({ type: 'SET_OWNER_INPUT', value: ownerInput.value });
@@ -243,6 +266,8 @@ function setBusy(busy) {
     // запуска бессмысленно — он уже передан в содержимое вкладки.
     for (const btn of document.querySelectorAll('.source-btn, .all-btn, .music-btn, .format-btn')) btn.disabled = busy;
     ownerInput.disabled = busy;
+    // «Отмена» — наоборот: активна ровно тогда, когда идёт операция.
+    cancelBtn.disabled = !busy;
 }
 
 function send(message) {
@@ -301,17 +326,22 @@ function render(state) {
         detailsEl.hidden = true;
     }
 
-    // Пока идёт подготовка, тоже нужен отсчёт: 30 секунд ожидания скрипта
-    // вкладки иначе выглядят как тишина. Считаем от startingAt, а не от
-    // startedAt: второй относится ко всему запуску и давал ложные минуты.
+    // Пока идёт подготовка, тоже нужен отсчёт: ожидание ответа вкладки иначе
+    // выглядит как тишина. Считаем от startingAt, а не от startedAt: второй
+    // относится ко всему запуску и давал ложные минуты.
     if (phase === 'starting') {
         const from = state.startingAt || state.startedAt;
         const seconds = from ? Math.round((Date.now() - from) / 1000) : 0;
-        statusEl.textContent = seconds > 50
-            ? `Подготовка… ${seconds} с — страница не отвечает, ждём до минуты`
+        statusEl.textContent = seconds > START_SECONDS - 2
+            ? `Подготовка… ${seconds} с — страница не отвечает, скоро покажу причину`
             : `Подготовка… ${seconds} с`;
         detailsEl.hidden = false;
-        detailsEl.textContent = 'Проверяю связь со вкладкой VK и запускаю сбор';
+        // Пустое поле ID — частый случай, когда определить владельца не выйдет:
+        // не ждём молча, а сразу подсказываем два выхода.
+        detailsEl.textContent = ownerInput.value.trim()
+            ? 'Проверяю связь со вкладкой VK и запускаю сбор'
+            : `Проверяю связь со вкладкой VK и запускаю сбор · ${START_SECONDS} с, `
+                + 'если не получится — предложу открыть нужную вкладку или вписать ID';
     }
 
     if (phase === 'done') {
@@ -332,7 +362,14 @@ function render(state) {
     // «сбора нет» не читается, а искать кнопку Debug в этот момент не надо.
     // Повторный вызов здесь запрещён: render() крутится по таймеру, и клик
     // в каждой итерации не давал свернуть журнал никогда.
-    if (phase === 'error') {
+    // Отмена — не ошибка: красного текста и раскрытия журнала она не заслуживает.
+    if (state.cancelled) {
+        statusEl.textContent = 'Операция отменена.';
+        detailsEl.hidden = false;
+        detailsEl.textContent = 'Сбор остановлен, недокачанные файлы не сохранены. Можно запустить заново.';
+        errorShownFor = null;
+        errorEl.hidden = true;
+    } else if (phase === 'error') {
         statusEl.textContent = PHASE_TEXT.error;
         showError(state.error || 'Неизвестная ошибка.');
         const runKey = state.logJobId || state.jobId || 'error';

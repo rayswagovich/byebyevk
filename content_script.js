@@ -11,7 +11,7 @@
     // старую копию скрипта, а PING у неё по-прежнему отвечает — по журналу этого
     // не видно. Меняйте число при каждой правке файла: background сверяет ответ
     // с ожидаемым и сам перезапускает вкладку.
-    const BUILD = 19;
+    const BUILD = 22;
 
     // --- Константы, сверенные с gallery-dl/extractor/vk.py ---
     // Хост берём текущий, чтобы сохранить домен сессии (vk.ru или vk.com).
@@ -174,6 +174,9 @@
         }
 
         while (true) {
+            // Отмена проверяется перед каждым пакетом: запрос к VK — самое
+            // долгое место цикла, и ждать его после нажатия «Отмена» незачем.
+            cancelCheckpoint();
             const fields = {
                 act: 'show',
                 al: '1',
@@ -649,6 +652,9 @@
         const startedAt = Date.now();
         const normalizeOptions = options.needUrl ? { needUrl: true } : {};
         for (let page = 0; page < 500; page += 1) {
+            // Та же проверка, что и в цикле фото: список музыки идёт сотнями
+            // пакетов, и без неё «Отмена» ждала бы конца обхода.
+            cancelCheckpoint();
             if (!all.length && Date.now() - startedAt > DEADLINE_MS) {
                 return { audios: all, total, error: null, ended: 'нет ответа за 2 минуты' };
             }
@@ -734,6 +740,28 @@
     }
 
     let running = false;
+    // Отмена снаружи. Прервать работающий цикл извне нельзя, поэтому фон
+    // присылает метку, а сбор проверяет её перед каждым запросом к VK.
+    let cancelRequested = false;
+    let cancelLogged = false;
+    // Бросается из места, где сбор обязан остановиться. Отдельный класс, чтобы
+    // не смешивать отмену с сетевой ошибкой: пользователь увидит «отменено»,
+    // а не «сеть не отвечает».
+    class Cancelled extends Error {
+        constructor() {
+            super('CANCELLED');
+            this.cancelled = true;
+        }
+    }
+
+    function cancelCheckpoint() {
+        if (!cancelRequested) return;
+        if (!cancelLogged) {
+            cancelLogged = true;
+            log('info', 'Отмена: прекращаю запросы к VK.');
+        }
+        throw new Cancelled();
+    }
     // Перехваченные адреса за время сбора: без них повторять запрос нечего.
     const probeCalls = [];
     const probeSeen = new Set();
@@ -770,22 +798,12 @@
             const negated = P.negateCommunityOwner(pageAlbum.ownerId, document.documentElement.outerHTML);
             log('info', `Открыт альбом ${pageAlbum.albumId} владельца ${negated} — качаю его, ` +
                 `id ${manualId} из поля ввода для этого не нужен`);
+            // Знак не подтвердился — качаем по адресу как есть, но говорим об
+            // этом в журнале. Раньше здесь был отказ; он превращал обычную
+            // выгрузку в тупик, ничего не защищая: знак сомнителен, а качать
+            // всё равно надо.
             if (pageAlbum.ownerId > 0 && negated === pageAlbum.ownerId) {
-                // Ни профиль страницы, ни разметка не подтвердили сообщество.
-                // Отличие существенно: у группы и человека с этим номером
-                // разные альбомы, и угадывать здесь нельзя.
-                const answer = await sendToBackground({ type: 'CURRENT_USER' });
-                const currentUserId = Number(answer?.userId) || null;
-                if (pageAlbum.ownerId === currentUserId) {
-                    log('info', `Это ваш собственный номер (${currentUserId}) — беру профиль, а не сообщество`);
-                } else {
-                    const error = currentUserId == null
-                        ? `Не удалось понять, чей это альбом: ${pageAlbum.ownerId} — профиль человека или сообщество с тем же номером. `
-                          + 'Войдите в VK на этой вкладке и откройте страницу сообщества — тогда знак подтвердится разметкой.'
-                        : `В ссылке ${location.pathname} id ${pageAlbum.ownerId} совпадает с номером вашего профиля, `
-                          + 'но страница на профиль не похожа. Откройте страницу сообщества и нажмите кнопку ещё раз.';
-                    return { status: 'error', error };
-                }
+                log('info', `Страница не подтвердила, сообщество это или профиль, — беру id из адреса: ${pageAlbum.ownerId}`);
             }
         }
 
@@ -795,10 +813,24 @@
                 ? { ownerId: manualId, kind: manualId < 0 ? 'group' : 'user', manual: true }
                 : detectOwner();
         if (!owner) {
-            return { status: 'error', error: 'Не удалось определить владельца страницы. Откройте профиль или альбом VK.' };
+            // Ответ на START_EXPORT уже ушёл синхронно («started»), а его
+            // результат никто не читает. Поэтому об ошибке нужно сказать
+            // отдельным сообщением — иначе попап навсегда остаётся в
+            // «Подготовка…», пока его не снимет сторож по таймауту.
+            const error = 'Не удалось определить, чьи данные скачивать. '
+                + 'Откройте вкладку с профилем или альбомом VK (vk.ru/photos<id>, vk.ru/album<id>_<id>) '
+                + 'либо введите ID владельца в поле под заголовком — например 639313668 для человека '
+                + 'или -227717739 для группы.';
+            log('error', error);
+            await sendToBackground({ type: 'EXPORT_ABORT', error });
+            return { status: 'error', error };
         }
 
         running = true;
+        // Метка отмены живёт один запуск: новый старт её снимает, иначе первый
+        // же checkpoint бросил бы Cancelled сразу после нажатия кнопки.
+        cancelRequested = false;
+        cancelLogged = false;
         const jobId = crypto.randomUUID();
         logJobId = jobId;
         probeCalls.length = 0;
@@ -911,6 +943,30 @@
                         seenAlbums.add(candidate.albumId);
                         lists.push({ ...candidate, source: 'albums' });
                     }
+
+                    // Список альбомов не нашёлся — кнопка не должна остаться
+                    // пустой: раньше она в этом случае не качала НИЧЕГО, то есть
+                    // выглядела сломанной при вполне живых фото. Запасной путь —
+                    // открытый альбом из адреса, а без него — все фото владельца.
+                    if (!lists.length) {
+                        const fromAddress = P.albumFromPagePath(location.pathname);
+                        if (fromAddress && fromAddress.albumId !== '000' && String(fromAddress.albumId) !== '0') {
+                            lists.push({
+                                albumId: String(fromAddress.albumId),
+                                ownerId: fromAddress.ownerId || pageOwnerId,
+                                title: 'Альбом ' + fromAddress.albumId,
+                                source: 'albums'
+                            });
+                            log('info', `Альбомы не нашлись — беру открытый из адреса: ${fromAddress.albumId}`);
+                        } else {
+                            lists.push({
+                                albumId: null,
+                                title: 'Все фото владельца',
+                                source: 'albums'
+                            });
+                            log('info', 'Альбомы не нашлись — качаю все фото владельца подряд');
+                        }
+                    }
                 }
 
                 // Фото профиля иконкой уходят в альбом 0, а не в поток photos<owner>,
@@ -940,6 +996,9 @@
             }
 
             for (const target of lists) {
+                // Между списками (фото профиля, сохранённые, альбомы) отмена
+                // тоже должна срабатывать сразу, а не после последнего.
+                cancelCheckpoint();
                 // Владелец конкретного списка: у альбома из ссылки это его
                 // собственный id (у сообщества отрицательный), у остальных —
                 // владелец страницы.
@@ -1015,6 +1074,12 @@
             await sendToBackground({ type: 'EXPORT_COLLECTED', jobId });
             return { status: 'collected' };
         } catch (error) {
+            // Отмену не показываем как сбой: состояние уже переведено фоном,
+            // и отдельная ошибка только перебила бы «Операция отменена».
+            if (error?.cancelled) {
+                log('info', 'Сбор остановлен по отмене.');
+                return { status: 'cancelled' };
+            }
             console.error('ByeByeVK: сбор прерван', error);
             await sendToBackground({ type: 'EXPORT_ERROR', jobId, error: String(error.message || error) });
             return { status: 'error', error: String(error.message || error) };
@@ -1034,23 +1099,13 @@
             sendResponse({ status: 'pong', build: BUILD });
             return;
         }
-        // Кто вошёл в этом браузере. Нужно, чтобы отличить сообщество от
-        // человека с тем же номером, когда минус в ссылке потерян: VK держит
-        // id текущего пользователя в глобалах страницы — читаем только их,
-        // без запросов и без токенов.
-        if (message?.type === 'CURRENT_USER') {
-            // Обёртку берём через try: страница VK определяет vk лениво, и
-            // чтение свойства может бросить. Ответ обязан уйти в любом случае,
-            // иначе запуск молча ждёт своих 5 секунд.
-            let userId = null;
-            try {
-                const vk = window.vk || (typeof globalThis.vk === 'object' && globalThis.vk) || {};
-                for (const candidate of [vk.id, vk.uid, vk.userId, vk.curUser]) {
-                    const num = Number(candidate);
-                    if (Number.isSafeInteger(num) && num > 0) { userId = num; break; }
-                }
-            } catch { /* не удалось — ответим null */ }
-            sendResponse({ status: 'ok', userId });
+        if (message?.type === 'CANCEL_EXPORT') {
+            // Фон уже перевёл состояние в «отменено»; здесь останавливаем
+            // собственные циклы. Ответ нужен, чтобы журнал показал факт.
+            cancelRequested = true;
+            // Пометку снимаем при следующем запуске: она относится к одному
+            // прогону, а не к скрипту на вкладке.
+            sendResponse({ status: 'cancelled' });
             return;
         }
         // Offscreen просит данные фото: качает их здесь, на странице vk.ru.
