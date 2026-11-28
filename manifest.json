@@ -1,7 +1,7 @@
 {
     "manifest_version": 3,
     "name": "ByeByeVK Exporter",
-    "version": "2.11.0",
+    "version": "2.12.0",
     "description": "Экспорт фотографий VK в ZIP-архив и списка музыки в CSV, TXT, JSON или M3U8 — без API-ключей, через вашу авторизованную сессию.",
     "minimum_chrome_version": "120",
     "content_security_policy": {

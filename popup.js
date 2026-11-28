@@ -121,23 +121,21 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
 
     // Введённый id переживает закрытие попапа: пользователь не должен вбивать
-    // его заново при каждом запуске. storage.local намеренно не используем —
-    // id никуда не уходит, но и хранить его после сессии браузера незачем.
-    // Восстановленное значение надо положить в lastState: тик рисует снимок
-    // раз в секунду, и без этой правки поле «отскакивало» бы к пустому.
+    // его заново при каждом запуске. Хранится он ОТДЕЛЬНЫМ ключом session
+    // (SET_OWNER_INPUT), а не в снимке состояния: снимок пишется под тем же
+    // ключом, что и состояние экспорта, и одна такая запись из попапа
+    // затирала настоящий снимок — состояние слетало к пустому.
     const restoreOwner = async () => {
-        try {
-            const stored = await chrome.storage.session.get('ownerInput');
-            if (stored?.ownerInput) {
-                ownerInput.value = stored.ownerInput;
-                lastState = { ...(lastState || {}), ownerInput: stored.ownerInput };
-            }
-        } catch { /* поле просто останется пустым */ }
+        const answer = await send({ type: 'GET_OWNER_INPUT' });
+        if (answer?.value) {
+            ownerInput.value = answer.value;
+            lastState = { ...(lastState || {}), ownerInput: answer.value };
+        }
     };
     await restoreOwner();
     ownerInput.addEventListener('input', () => {
         lastState = { ...(lastState || {}), ownerInput: ownerInput.value };
-        chrome.storage.session.set({ ownerInput: ownerInput.value }).catch(() => {});
+        send({ type: 'SET_OWNER_INPUT', value: ownerInput.value });
     });
 
     const { state, log } = await send({ type: 'GET_STATE' });
@@ -179,6 +177,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 // Последний снимок состояния: нужен тику, чтобы обновлять таймеры.
 let lastState = null;
+
+// Запуск, ошибку которого пользователь уже видел. Журнал раскрывается один
+// раз на запуск: иначе тик раз в секунду снова и снова вызывал debugBtn.click()
+// и свёрнутый вручную журнал открывался бесконечно.
+let errorShownFor = null;
 
 function timeOf(entry) {
     return new Date(entry.at).toLocaleTimeString('ru-RU', { hour12: false });
@@ -224,6 +227,7 @@ async function requestExport(sources, btn, format = FORMAT) {
     errorEl.hidden = true;
     statusEl.textContent = 'Запуск…';
     logEl.replaceChildren(); // новый запуск — чистый журнал
+    errorShownFor = null;    // новая ошибка снова раскроет журнал
 
     const response = await send({ type: 'REQUEST_START', sources, format, ownerId: owner.value });
     if (response?.status === 'error') {
@@ -311,18 +315,33 @@ function render(state) {
     }
 
     if (phase === 'done') {
-        statusEl.textContent = 'Готово. Проверьте загрузки Chrome.';
-        detailsEl.hidden = false;
-        detailsEl.textContent = formatDetails(state, state.packed || 0, state.packedTotal);
+        // Пустая выгрузка без сбоя (например, у сообщества нет именованных
+        // альбомов): это не ошибка и не «готово, смотрите загрузки».
+        if (state.empty) {
+            statusEl.textContent = 'Готово, но скачивать нечего.';
+            detailsEl.hidden = false;
+            detailsEl.textContent = 'В выбранном источнике не нашлось фотографий. Попробуйте другую кнопку.';
+        } else {
+            statusEl.textContent = 'Готово. Проверьте загрузки Chrome.';
+            detailsEl.hidden = false;
+            detailsEl.textContent = formatDetails(state, state.packed || 0, state.packedTotal);
+        }
     }
 
-    // Ошибка раскрывает журнал сама: без него причина «сбора нет» не читается,
-    // а искать кнопку Debug в этот момент пользователь не должен.
+    // Ошибка раскрывает журнал сама — один раз на запуск: без него причина
+    // «сбора нет» не читается, а искать кнопку Debug в этот момент не надо.
+    // Повторный вызов здесь запрещён: render() крутится по таймеру, и клик
+    // в каждой итерации не давал свернуть журнал никогда.
     if (phase === 'error') {
         statusEl.textContent = PHASE_TEXT.error;
         showError(state.error || 'Неизвестная ошибка.');
-        if (logEl.hidden) debugBtn.click();
+        const runKey = state.logJobId || state.jobId || 'error';
+        if (errorShownFor !== runKey) {
+            errorShownFor = runKey;
+            if (logEl.hidden) debugBtn.click();
+        }
     } else {
+        errorShownFor = null;
         errorEl.hidden = true;
     }
 }

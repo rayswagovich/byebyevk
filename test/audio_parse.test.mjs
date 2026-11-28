@@ -202,3 +202,43 @@ test('detectOwner понимает страницу «Музыка»: /audios<id
     assert.deepEqual(P.detectOwner('https://vk.ru/audios639313668'), { ownerId: 639313668, kind: 'audios' });
     assert.deepEqual(P.detectOwner('https://vk.com/audios-227717739'), { ownerId: -227717739, kind: 'audios' });
 });
+
+test('ссылка на альбом сообщества: отрицательный владелец и строка «00»', () => {
+    // Живой пример из задачи: /album-227717739_00. «00» нельзя превращать
+    // в число 0 — это другой альбом.
+    assert.deepEqual(P.albumFromPagePath('/album-227717739_00'), { ownerId: -227717739, albumId: '00' });
+    assert.equal(P.buildListParam(-227717739, '00'), 'album-227717739_00');
+    const owner = P.detectOwner('https://vk.ru/album-227717739_00');
+    assert.equal(owner.ownerId, -227717739);
+    assert.equal(owner.kind, 'albums');
+});
+
+test('ссылка без минуса разбирается, а знак восстанавливается по разметке', () => {
+    // Минус в ссылке есть не всегда: у сообщества встречается и
+    // album227717739_00. Разбор отдаёт число как есть, а превратить его в
+    // сообщество должен вызывающий — по ссылке /club<id> на странице.
+    const owner = P.detectOwner('https://vk.ru/album227717739_00');
+    assert.equal(owner.ownerId, 227717739);
+    assert.equal(owner.albumId, '00');
+    assert.equal(P.negateCommunityOwner(227717739, '<a href="/club227717739">'), -227717739);
+    // Человек с тем же номером остаётся человеком: public-ссылки на него нет.
+    assert.equal(P.negateCommunityOwner(227717739, ''), 227717739);
+    assert.equal(P.buildListParam(-227717739, '00'), 'album-227717739_00');
+});
+
+test('продолжения альбома сообщества: payload[1][4] как таблица и как массив', () => {
+    const asTable = { payload: [0, [-227717739, 4, 0, [], { 0: { id: -227717739, offset: 4 } }]] };
+    assert.deepEqual(P.getPhotoDonors(asTable), [{ ownerId: -227717739, offset: 4 }]);
+    const asArray = { payload: [0, [-227717739, 4, 0, [], [{ id: -639313668, offset: 12 }]]] };
+    assert.deepEqual(P.getPhotoDonors(asArray), [{ ownerId: -639313668, offset: 12 }]);
+});
+
+test('продолжений нет — обычный случай, а не ошибка', () => {
+    // У своего профиля на месте payload[1][4] стоит null.
+    assert.deepEqual(P.getPhotoDonors({ payload: [0, [7, 2, 0, [], null]] }), []);
+    assert.deepEqual(P.getPhotoDonors({ payload: [0, [7, 2, 0, []]] }), []);
+    assert.deepEqual(P.getPhotoDonors(null), []);
+    // Мусор в таблице отбрасывается, а не превращается в переход к id 0.
+    assert.deepEqual(P.getPhotoDonors({ payload: [0, [7, 1, 0, [], [{ id: 0, offset: 1 }]]] }), []);
+    assert.deepEqual(P.getPhotoDonors({ payload: [0, [7, 1, 0, [], [{ id: -1 }]]] }), []);
+});

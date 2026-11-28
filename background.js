@@ -70,6 +70,17 @@ async function handleMessage(message, sender) {
         case 'LOG':
             return onLog(message);
 
+        case 'SET_OWNER_INPUT':
+            // Поле id в попапе: отдельный ключ, чтобы запись из попапа не
+            // затирала снимок состояния экспорта.
+            await chrome.storage.session.set({ [OWNER_INPUT_KEY]: String(message.value ?? '').slice(0, 40) });
+            return { status: 'ok' };
+
+        case 'GET_OWNER_INPUT': {
+            const stored = await chrome.storage.session.get(OWNER_INPUT_KEY);
+            return { status: 'ok', value: stored[OWNER_INPUT_KEY] || '' };
+        }
+
         case 'GET_STATE':
             // Попап при открытии мог застать состояние брошенного запуска:
             // воркер умер посреди подготовки, и фаза осталась в хранилище.
@@ -84,15 +95,28 @@ async function handleMessage(message, sender) {
 
 // --- Управление состоянием ---
 // storage.session переживает перезапуск SW в пределах сессии браузера.
+// Значение id из поля ввода живёт там же, но отдельным ключом: снимок
+// состояния попап пишет сам ради одного этого поля (см. POPUP_STATE), и
+// записывать в него настоящее состояние нельзя.
+const POPUP_STATE = 'popupState';
+// Значение поля «ID» в попапе: отдельный ключ, чтобы не смешиваться с
+// состоянием экспорта.
+const OWNER_INPUT_KEY = 'ownerInputValue';
+
 async function getState() {
-    const stored = await chrome.storage.session.get(SESSION_KEY);
-    return stored[SESSION_KEY] || null;
+    const stored = await chrome.storage.session.get([SESSION_KEY, POPUP_STATE]);
+    // Снимок попапа — запасной вариант для состояний, записанных до того,
+    // как попап перестал трогать этот ключ. Данные запуска он не подменяет.
+    return stored[SESSION_KEY] || stored[POPUP_STATE] || null;
 }
 
 async function setState(patch) {
     const current = (await getState()) || {};
     const next = { ...current, ...patch };
     await chrome.storage.session.set({ [SESSION_KEY]: next });
+    // Снимок попапа удаляем: иначе он перекроет настоящее состояние при первом
+    // же сне воркера (см. getState) и экспорт пойдёт по пустому полю.
+    await chrome.storage.session.remove(POPUP_STATE);
     broadcast({ type: 'STATE_CHANGED', state: next });
     return next;
 }
@@ -209,6 +233,8 @@ async function requestStart({ sources, format, ownerId } = {}) {
         format: fmt,
         packFormat,
         // Ручной id: контент-скрипт берёт его вместо владельца страницы.
+        // Значение запоминается здесь, а не запросом попапа: снимок состояния
+        // попап пишет сам, и два писателя в один ключ затирали друг друга.
         ownerOverride: manualOwner,
         // У музыкального запуска нет фото: без этого сброса архив прошлого
         // прогона попал бы в новый список.
@@ -242,6 +268,29 @@ async function requestStart({ sources, format, ownerId } = {}) {
         // этого ответить некому. Разово инжектировать нельзя: манифестный
         // тогда будет остановлен гардом и не запустит сбор после навигации.
         if (reloaded) await waitForContentScript(tab.id);
+        // Кто вошёл в этом браузере. Нужно только для ручного id: у сообщества
+        // и человека номера не пересекаются, но минус в ссылке VK пишет не
+        // всегда, и по одному числу отличить «моё сообщество» от «человека
+        // с тем же номером» нельзя. Пусто — ручной id не принимается ни для
+        // фото (проверка не пройдёт), ни молча как чужой владелец.
+        let currentUserId = null;
+        if (manualOwner != null) {
+            const answer = await withTimeout(
+                chrome.tabs.sendMessage(tab.id, { type: 'CURRENT_USER' }, { frameId: 0 }),
+                5_000,
+                'страница не ответила на запрос пользователя'
+            ).catch(() => null);
+            currentUserId = Number(answer?.userId) || null;
+            // Идём по альбому открытой страницы: это адрес VK, и он важнее
+            // ручного числа — в нём номер понятен без догадок.
+            if (manualOwner > 0 && currentUserId == null) {
+                await onLog({
+                    jobId: (await getState())?.logJobId,
+                    level: 'info',
+                    text: 'Кто вошёл в VK, определить не удалось — ручной id смотрю по адресу страницы.'
+                });
+            }
+        }
         // Ответ может не прийти вовсе (скрипт вкладки не ответил) — тогда
         // сообщение повисло бы навсегда, а пользователь ждал бы молчаливо.
         const response = await withTimeout(chrome.tabs.sendMessage(tab.id, {
@@ -300,7 +349,7 @@ async function getActiveVkTab(directAlbum, ignoreUrl = false) {
 // Отпечаток content_script.js. Должен совпадать с BUILD в нём: вкладка,
 // открытая до перезагрузки расширения, отвечает на PING старой копией, и без
 // сверки работают старые правила сбора — молча.
-const EXPECTED_BUILD = 17;
+const EXPECTED_BUILD = 18;
 
 // Ждёт, пока обновлённая вкладка отдаст PING нужной сборки.
 async function waitForContentScript(tabId) {
@@ -766,6 +815,16 @@ async function onCollected({ jobId }) {
         // читал, что источник не поддерживается, хотя дело в разборе страницы.
         const sources = state.sources || [];
         const names = sources.map((key) => SOURCE_NAME[key]).join(', ');
+        // У сообщества именованных альбомов может не быть вовсе — это норма,
+        // а не сбой: пустая выгрузка не должна выглядеть красной ошибкой.
+        const albumsOnly = sources.length === 1 && sources[0] === 'albums';
+        if (albumsOnly) {
+            const note = `Альбомов с фотографиями у владельца ${state.ownerOverride ?? state.ownerId ?? ''}`.trim()
+                + ' не нашлось. Это не ошибка: у сообщества может не быть именованных альбомов. '
+                + 'Фото профиля и «Сохранённые» качаются отдельными кнопками; что именно запрашивал VK, видно в Debug.';
+            await finishWithoutPhotos(note, count);
+            return { status: 'done', count: 0 };
+        }
         let hint = 'На открытой странице не нашлось ни одного фото. Проверьте, что открыт нужный профиль и вы авторизованы.';
         if (sources.includes('albums')) {
             hint = state.ownerId
@@ -805,6 +864,22 @@ async function onCollected({ jobId }) {
         await setState({ phase: 'error', error: 'Не удалось запустить упаковку: ' + String(error.message || error) });
         return { status: 'error' };
     }
+}
+
+// Пустая выгрузка, которая не является сбоем: собирать нечего, но и чинить
+// нечего. Фаза «done» с пометкой empty — попап покажет спокойное объяснение
+// вместо красной ошибки.
+async function finishWithoutPhotos(note, count) {
+    await disarmGuard();
+    await setState({
+        phase: 'done',
+        empty: true,
+        photoCount: count,
+        failedCount: 0,
+        filename: null,
+        finishedAt: Date.now()
+    });
+    await onLog({ jobId: (await getState())?.jobId, level: 'info', text: note });
 }
 
 async function onError({ jobId, error }) {

@@ -94,6 +94,39 @@
         return { raw, total };
     }
 
+    // Продолжение альбома сообщества. VK отдаёт альбом клуба не целиком: он
+    // разложен по профилям участников, а связка лежит в payload[1][4]:
+    //   { "0": { "id": <id сообщества>, "offset": N }, "1": { … } }
+    // (ключи — порядковые, внутри id и offset). У своего профиля на месте
+    // этого элемента null, поэтому функция и возвращает пустой массив —
+    // «продолжений нет» здесь обычное дело, а не ошибка.
+    // Известны и другие имена полей (owner_id/list_id вместо id), поэтому
+    // принимаем любой числовой идентификатор и не угадываем дальше.
+    function getPhotoDonors(data) {
+        const inner = getInner(data);
+        if (!inner) return [];
+        const raw = inner[4];
+        if (!raw || typeof raw !== 'object') return [];
+
+        const items = [];
+        const push = (value) => {
+            if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+            const ownerId = Number(value.id ?? value.owner_id ?? value.list_id ?? value.owner);
+            const offset = Number(value.offset ?? value.start ?? value.from);
+            // Только осмысленные пары: id владельца не ноль, offset не меньше нуля.
+            if (!Number.isSafeInteger(ownerId) || ownerId === 0) return;
+            if (!Number.isSafeInteger(offset) || offset < 0) return;
+            items.push({ ownerId, offset });
+        };
+
+        if (Array.isArray(raw)) {
+            for (const item of raw) push(item);
+        } else {
+            for (const key of Object.keys(raw)) push(raw[key]);
+        }
+        return items;
+    }
+
     // Массив объектов фото. В нём нет готового url: размеры лежат под ключами
     // w_src / z_src / y_src ... , поэтому нормализуем к { id, url, width, height, description }.
     const SIZE_ORDER = ['w', 'z', 'y', 'x', 'r', 'q', 'p', 'o'];
@@ -163,18 +196,30 @@
         return urls.reverse(); // сначала самые крупные
     }
 
-    // Путь, по которому VK открывает внутренние разделы. Совпадает и с
-    // обычным pathname, и с `z=`-параметром в URL вида /feed?z=albums123.
+    // id владельца из ссылки в том виде, в каком его пишет VK: минус перед
+    // числом означает сообщество, и в ссылке он часто теряется
+    // (album227717739_00 у клуба -227717739). Знак восстанавливается по
+    // разметке страницы — по ссылкам /club<id> или /public<id>.
+    // Раньше функция разбирала только links из z=/w=, а обычный адрес
+    // /album<owner>_<id> (в том числе у сообщества) оставался без минуса.
     function parseVkPath(path) {
         // В z=/w= путь приходит без ведущего слэша ("albums123").
-        const pathname = '/' + path.replace(/^\/+/, '');
+        const pathname = '/' + String(path || '').replace(/^\/+/, '');
+
+        // /club<id>, /public<id>, /event<id>, gid=<id> — сообщество: id
+        // отрицательный, и минус здесь часть значения.
         const gid = pathname.match(/^\/(?:gid|club|public|event)(\d+)/);
         if (gid) return { ownerId: -Number(gid[1]), kind: 'group' };
 
-        // /album<owner>_<id> (в т.ч. с /pending) — открытый альбом.
+        // /album<owner>_<id> (в т.ч. с /pending) — открытый альбом. Минус
+        // перед владельцем ВСТРЕЧАЕТСЯ, но VK часто его не пишет
+        // (album227717739_00 у клуба -227717739), поэтому знак уточняется
+        // отдельно — negateCommunityOwner по разметке страницы.
         const album = pathname.match(/^\/album(-?\d+)_(\d+)(?:\/|$)/);
         if (album) {
-            return { ownerId: Number(album[1]), kind: 'albums', albumId: Number(album[2]) };
+            // id альбома — строка: у сообществ «00» и «0» это разные альбомы,
+            // а Number('00') превратил бы первый в ноль.
+            return { ownerId: Number(album[1]), kind: 'albums', albumId: album[2] };
         }
 
         // /photo<owner>_<id> — отдельное фото; «Сохранённые» открываются так
@@ -182,7 +227,8 @@
         const photo = pathname.match(/^\/photo(-?\d+)_(\d+)(?:\/|$)/);
         if (photo) return { ownerId: Number(photo[1]), kind: 'photo' };
 
-        // /photos123 или /photos-456; знак обязателен для сообществ.
+        // /photos123 или /photos-456. Минус тоже может отсутствовать —
+        // уточняется так же, как у альбома.
         const photos = pathname.match(/^\/photos(-?\d+)(?:\/|$)/);
         if (photos) return { ownerId: Number(photos[1]), kind: 'photos' };
 
@@ -695,6 +741,7 @@
         stripJsonPrefix,
         getTotal,
         getPhotoPageInfo,
+        getPhotoDonors,
         getInner,
         getNextOffset,
         rawNext,

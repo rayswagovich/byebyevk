@@ -11,7 +11,7 @@
     // старую копию скрипта, а PING у неё по-прежнему отвечает — по журналу этого
     // не видно. Меняйте число при каждой правке файла: background сверяет ответ
     // с ожидаемым и сам перезапускает вкладку.
-    const BUILD = 17;
+    const BUILD = 19;
 
     // --- Константы, сверенные с gallery-dl/extractor/vk.py ---
     // Хост берём текущий, чтобы сохранить домен сессии (vk.ru или vk.com).
@@ -118,16 +118,60 @@
     }
 
     // --- 3. Пагинация одного списка ---
+    // Фото сообщества VK отдаёт не целиком: полный альбом разложен по
+    // профилям участников, и связка лежит в payload[1][4] — таблицей
+    // { «0»: {id: <id сообщества>, offset: N}, «1»: … }. Отсюда переходы:
+    // каждый следующий запрос идёт к al_photos.php уже от лица сообщества,
+    // поэтому в поля добавляются его owner_id и actor_id.
+    let donorsLogged = false;
     async function fetchPhotoList(ownerId, albumId, listOverride, onProgress) {
         let offset = 0;
         let total = null;
         const all = [];
         const seen = new Set();
         let attempt = 0;
-        const list = listOverride || P.buildListParam(ownerId, albumId);
+        let list = listOverride || P.buildListParam(ownerId, albumId);
+        // Чей сеанс называет запрос. У своего профиля это null: VK берёт
+        // владельца из сессии, и лишние поля ему не нужны.
+        let asOwner = null;
+        // Продолжения по сообществам: очередь переходов [владелец, offset].
+        // Без неё обход вставал на первом пакете общинного альбома.
+        const donorQueue = [];
+        const donorsSeen = new Set();
+        // Переходы из последнего пакета. Объявлены здесь, а не внутри цикла:
+        // решения «конец списка или переход» читают их после разбора.
+        let donors = [];
         // Страховка от рассинхрона с VK: если реальный список короче объявленного
         // total, честно останавливаемся по прыжкам offset'а, а не по total.
         const offsets = [0];
+
+        // Владелец, к которому перейдёт следующий запрос, и куда встать в его
+        // списке: id сообщества всегда отрицательный и уже входит в list.
+        function nextDonor() {
+            while (donorQueue.length) {
+                const step = donorQueue.shift();
+                if (!step.ownerId || !albumId || !/^\d+$/.test(String(albumId))) {
+                    // Переходы приходят только для альбомов: у потока
+                    // photos<owner> своей таблицы продолжений не бывает.
+                    return null;
+                }
+                // id сообщества всегда отрицательный, и он уже входит в list.
+                return { list: 'album' + step.ownerId + '_' + albumId, offset: step.offset, asOwner: step.ownerId };
+            }
+            return null;
+        }
+
+        // Переходы из последнего пакета. Один и тот же владелец с тем же
+        // offset'ом повторно не ставим: иначе цикл на пустом пакете.
+        function enqueueDonors() {
+            for (const donor of donors) {
+                const key = donor.ownerId + '@' + donor.offset;
+                if (donorsSeen.has(key)) continue;
+                donorsSeen.add(key);
+                if (donorQueue.length >= 200) break;
+                donorQueue.push(donor);
+            }
+        }
 
         while (true) {
             const fields = {
@@ -137,6 +181,13 @@
                 list,
                 offset: String(offset)
             };
+            // Сеанс сообщества: те же поля, но запрос говорит от его лица.
+            // Проверено на клубе: без actor_id VK возвращает пакеты своего
+            // профиля вместо альбома сообщества.
+            if (asOwner != null) {
+                fields.owner_id = String(asOwner);
+                fields.actor_id = String(asOwner);
+            }
 
             let data;
             try {
@@ -172,6 +223,20 @@
             if (info.total != null && total != null && info.total > total) {
                 log('info', `${list}: VK пересмотрел total ${total} → ${info.total}`);
                 total = info.total;
+            }
+
+            // Сообщества-«доноры»: VK кладёт в payload[1][4] таблицу вида
+            // { "0": {"id": <club id>, "offset": N}, … }. Без неё альбом
+            // сообщества не обойти: продолжение лежит уже в чужом al_photos.php.
+            // Переменная живёт до конца итерации цикла: решения ниже — про
+            // конец списка или переход — читают её уже после разбора пакета.
+            donors = P.getPhotoDonors(data);
+            if (donors.length && !donorsLogged) {
+                donorsLogged = true;
+                // id сообщества печатаем: по нему видно, куда перешёл сбор.
+                // Токенов и section_id в ответе нет — там только числа.
+                log('info', `${list}: VK отдал продолжение по сообществам — ` +
+                    donors.map((d) => `id ${d.ownerId} с offset ${d.offset}`).join(', '));
             }
 
             // VK добивает последний пакет уже показанными фото. Их нельзя
@@ -217,6 +282,16 @@
             // VK объявил больший total, но отдаёт по 10 фото уже собранного
             // начала — дальше двигаться бессмысленно, иначе это бесконечный цикл.
             if (added.length === 0) {
+                // Новых фото нет, но VK мог перевести сбор к следующему
+                // сообществу — тогда это не конец, а переход.
+                if (donors.length) {
+                    enqueueDonors();
+                    ({ list, offset, asOwner } = nextDonor() || {});
+                    offsets.length = 0;
+                    offsets.push(offset);
+                    await sleep(jitter());
+                    continue;
+                }
                 return { photos: all, total, error: null, ended: 'в пакете нет новых фото' };
             }
 
@@ -233,7 +308,20 @@
             const shortPage = info.raw > 0 && info.raw < 10;
             const next = P.getNextOffset(data, offset);
             // Альбом: пачки по 10 идут до пустой. rawNext=0 на каждой — не конец.
+            // Для сообщества пачка может оказаться последней в своём сеансе —
+            // тогда VK называет следующего владельца в payload[1][4].
             if (albumList) {
+                if (donors.length) {
+                    enqueueDonors();
+                    const step = nextDonor();
+                    if (step) {
+                        ({ list, offset, asOwner } = step);
+                        offsets.length = 0;
+                        offsets.push(offset);
+                        await sleep(jitter());
+                        continue;
+                    }
+                }
                 offsets.push(offset + info.raw);
                 offset += info.raw;
                 await sleep(jitter());
@@ -243,6 +331,20 @@
             // а не «конец»: так ведёт себя лента «Сохранённых».
             if (next === null && exhausted && !shortPage) {
                 return { photos: all, total, error: null, ended: 'последняя страница' };
+            }
+            // Следующая порция альбома сообщества: сеанс тот же, меняются
+            // только offset и владелец. Проверяем это до вывода «конец»:
+            // у сообществ next приходит нулевым почти всегда.
+            if (donors.length) {
+                enqueueDonors();
+                const step = nextDonor();
+                if (step) {
+                    ({ list, offset, asOwner } = step);
+                    offsets.length = 0;
+                    offsets.push(offset);
+                    await sleep(jitter());
+                    continue;
+                }
             }
             if (next === null && !exhausted && !shortPage) {
                 // Полный пакет и «дальше нет», хотя total не закрыт: список
@@ -650,13 +752,48 @@
         const wanted = new Set(SOURCE_KEYS.filter((key) => !Array.isArray(sources) || sources.includes(key)));
 
         // Ручной id из попапа перекрывает страницу: пользователь просил не
-        // переключать вкладки, поэтому и владелец, и вид списка берутся из
-        // введённого числа. Тип страницы (альбом, отдельное фото) при этом
-        // не наследуется — иначе сбор пошёл бы по чужому альбому.
+        // переключать вкладки, поэтому владелец берётся из введённого числа.
         const manualId = Number.isSafeInteger(ownerId) && ownerId !== 0 ? ownerId : null;
-        const owner = manualId != null
-            ? { ownerId: manualId, kind: manualId < 0 ? 'group' : 'user', manual: true }
-            : detectOwner();
+
+        // Альбом из адреса страницы важнее ручного числа. Причина не в
+        // удобстве: VK пишет минус у сообществ не всегда, а число у человека и
+        // группы не пересекается, поэтому по одному числу отличить «моё
+        // сообщество» от «человека с тем же номером» нельзя — а в адресе номер
+        // и знак видит сам VK. Пользователь открыл ровно этот альбом, значит
+        // его и качаем; ручное число ниже используется как обычный владелец.
+        const pageAlbum = P.albumFromPagePath(location.pathname);
+        // Совпал ли адрес страницы с введённым id: тогда качается именно
+        // открытый альбом (albumId нужен ниже).
+        const albumMatches = Boolean(pageAlbum) && manualId != null
+            && Math.abs(pageAlbum.ownerId) === Math.abs(manualId);
+        if (albumMatches) {
+            const negated = P.negateCommunityOwner(pageAlbum.ownerId, document.documentElement.outerHTML);
+            log('info', `Открыт альбом ${pageAlbum.albumId} владельца ${negated} — качаю его, ` +
+                `id ${manualId} из поля ввода для этого не нужен`);
+            if (pageAlbum.ownerId > 0 && negated === pageAlbum.ownerId) {
+                // Ни профиль страницы, ни разметка не подтвердили сообщество.
+                // Отличие существенно: у группы и человека с этим номером
+                // разные альбомы, и угадывать здесь нельзя.
+                const answer = await sendToBackground({ type: 'CURRENT_USER' });
+                const currentUserId = Number(answer?.userId) || null;
+                if (pageAlbum.ownerId === currentUserId) {
+                    log('info', `Это ваш собственный номер (${currentUserId}) — беру профиль, а не сообщество`);
+                } else {
+                    const error = currentUserId == null
+                        ? `Не удалось понять, чей это альбом: ${pageAlbum.ownerId} — профиль человека или сообщество с тем же номером. `
+                          + 'Войдите в VK на этой вкладке и откройте страницу сообщества — тогда знак подтвердится разметкой.'
+                        : `В ссылке ${location.pathname} id ${pageAlbum.ownerId} совпадает с номером вашего профиля, `
+                          + 'но страница на профиль не похожа. Откройте страницу сообщества и нажмите кнопку ещё раз.';
+                    return { status: 'error', error };
+                }
+            }
+        }
+
+        const owner = albumMatches
+            ? { ownerId: pageAlbum.ownerId, kind: 'albums' }
+            : manualId != null
+                ? { ownerId: manualId, kind: manualId < 0 ? 'group' : 'user', manual: true }
+                : detectOwner();
         if (!owner) {
             return { status: 'error', error: 'Не удалось определить владельца страницы. Откройте профиль или альбом VK.' };
         }
@@ -682,8 +819,36 @@
         // /album<owner>_<id> в самом URL показывает ровно один альбом — это
         // и есть намерение пользователя. /photo…?z=… — отдельное фото, его
         // перекрытие не считается; смотрим только путь без z=/w=.
-        // При ручном id URL ничего не значит: он описывает другого владельца.
-        const directAlbum = owner.manual ? null : P.albumFromPagePath(location.pathname);
+        // Ручное число адресу не мешает: при совпадении номера (albumMatches)
+        // качается открытый альбом, а при несовпадении — владелец из поля.
+        const directAlbum = (albumMatches || manualId == null)
+            ? P.albumFromPagePath(location.pathname)
+            : null;
+        // Номер альбома в ссылке хранится строкой: у сообщества «00» и «0» —
+        // разные альбомы, а Number('00') свёл бы первый к нулю.
+        if (directAlbum) directAlbum.albumId = String(directAlbum.albumId);
+
+        // Знак владельца восстанавливаем сами. В ссылке минус перед id есть не
+        // всегда: у сообщества -227717739 встречается и album227717739_00, и
+        // album-227717739_00 — причём такие адреса попадаются и со страниц
+        // обычных профилей. Две подсказки, в этом порядке:
+        //  1) страница сама — профиль сообщества (её владелец уже отрицательный,
+        //     и номер в ссылке совпадает с ним по модулю);
+        //  2) разметка — есть ли на странице ссылка /club<id> или /public<id>
+        //     (это же правило уже работает для «Сохранённых»).
+        if (directAlbum && directAlbum.ownerId > 0) {
+            const pageIsThisCommunity = pageOwnerId < 0 && Math.abs(pageOwnerId) === directAlbum.ownerId;
+            const signed = pageIsThisCommunity
+                ? pageOwnerId
+                : P.negateCommunityOwner(directAlbum.ownerId, document.documentElement.outerHTML);
+            if (signed < 0) {
+                log('info', `Альбом ${directAlbum.albumId} в ссылке без минуса — это сообщество ${signed}`);
+                directAlbum.ownerId = signed;
+            }
+        }
+        if (directAlbum && directAlbum.ownerId < 0) {
+            log('info', `Альбом сообщества: владелец ${directAlbum.ownerId}, альбом ${directAlbum.albumId}`);
+        }
 
         log('info', owner.manual
             ? `Владелец из поля ввода: ${owner.ownerId} (${owner.kind}); страница ${location.host}${location.pathname} — только как источник сессии`
@@ -709,8 +874,16 @@
                 // В URL VK сохранённые фотографии обозначены именно суффиксом _000.
                 // Не преобразуем его в число: Number('000') === 0, а это фото профиля.
                 const isSavedAlbum = directAlbum.albumId === '000';
+                // Владелец альбома берётся из ссылки: у сообщества id там
+                // отрицательный, и именно он нужен в list=album<owner>_<id>.
+                // Раньше брался владелец страницы, и у ссылки на чужой клуб
+                // запрос уходил не туда.
+                const albumOwner = directAlbum.ownerId || pageOwnerId;
                 lists = [{
+                    // id альбома остаётся строкой: «00» и «0» — разные альбомы
+                    // сообщества, и Number('00') превратил бы первый в ноль.
                     albumId: isSavedAlbum ? null : directAlbum.albumId,
+                    ownerId: albumOwner,
                     listOverride: isSavedAlbum ? P.buildListParam(pageOwnerId, '000') : null,
                     title: isSavedAlbum ? 'Сохранённые фото' : 'Альбом ' + directAlbum.albumId,
                     source: isSavedAlbum ? 'saved' : 'albums'
@@ -767,10 +940,14 @@
             }
 
             for (const target of lists) {
-                const listName = target.listOverride || P.buildListParam(owner.ownerId, target.albumId);
+                // Владелец конкретного списка: у альбома из ссылки это его
+                // собственный id (у сообщества отрицательный), у остальных —
+                // владелец страницы.
+                const listOwner = target.ownerId || pageOwnerId;
+                const listName = target.listOverride || P.buildListParam(listOwner, target.albumId);
                 log('info', `Запрос «${target.title}» (list=${listName})…`);
                 const result = await fetchPhotoList(
-                    pageOwnerId,
+                    listOwner,
                     target.albumId,
                     target.listOverride,
                     (progress) => sendToBackground({
@@ -855,6 +1032,25 @@
             // копию скрипта, а по журналу это не видно — молчаливо работают
             // старые правила сбора и старый формат строк.
             sendResponse({ status: 'pong', build: BUILD });
+            return;
+        }
+        // Кто вошёл в этом браузере. Нужно, чтобы отличить сообщество от
+        // человека с тем же номером, когда минус в ссылке потерян: VK держит
+        // id текущего пользователя в глобалах страницы — читаем только их,
+        // без запросов и без токенов.
+        if (message?.type === 'CURRENT_USER') {
+            // Обёртку берём через try: страница VK определяет vk лениво, и
+            // чтение свойства может бросить. Ответ обязан уйти в любом случае,
+            // иначе запуск молча ждёт своих 5 секунд.
+            let userId = null;
+            try {
+                const vk = window.vk || (typeof globalThis.vk === 'object' && globalThis.vk) || {};
+                for (const candidate of [vk.id, vk.uid, vk.userId, vk.curUser]) {
+                    const num = Number(candidate);
+                    if (Number.isSafeInteger(num) && num > 0) { userId = num; break; }
+                }
+            } catch { /* не удалось — ответим null */ }
+            sendResponse({ status: 'ok', userId });
             return;
         }
         // Offscreen просит данные фото: качает их здесь, на странице vk.ru.
